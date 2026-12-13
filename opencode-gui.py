@@ -608,6 +608,7 @@ class Session:
     folder: str = ""
     started: float | None = None
     terminal_name: str = ""
+    max_rotations: int | None = None
 
     def snapshot(self) -> dict:
         with LOCK:
@@ -620,6 +621,7 @@ class Session:
                 "folder": self.folder,
                 "started": self.started,
                 "terminal": self.terminal_name,
+                "max_rotations": self.max_rotations,
             }
 
 
@@ -650,6 +652,32 @@ def _waiter(proc: subprocess.Popen, mode: str) -> None:
         emit("gui", f"session ended — exit code {rc}")
 
 
+def _parse_max_rotations(payload: dict) -> tuple[int | None, str | None]:
+    """Per-launch MAX_ROTATIONS override: None = use the saved setting."""
+    raw = payload.get("max_rotations")
+    if raw is None or raw == "":
+        return None, None
+    if isinstance(raw, bool):
+        return None, "max_rotations must be a whole number between 0 and 100"
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return None, "max_rotations must be a whole number between 0 and 100"
+    if isinstance(raw, float) and raw != n:
+        return None, "max_rotations must be a whole number between 0 and 100"
+    if not 0 <= n <= 100:
+        return None, "max_rotations must be between 0 and 100 (0 = unlimited)"
+    return n, None
+
+
+def _session_env(max_rotations: int | None) -> dict:
+    env = os.environ.copy()
+    env["OCI_GUI"] = "1"
+    if max_rotations is not None:
+        env["OCI_MAX_ROTATIONS"] = str(max_rotations)
+    return env
+
+
 def build_args(target: str, route: str, rotate: bool, flags: list[str]) -> list[str]:
     args: list[str] = ["--desktop" if target == "DESKTOP" else "--cli"]
     args += ["--preset", route.lower()]
@@ -678,6 +706,9 @@ def start_session(payload: dict) -> tuple[bool, str, dict]:
     if route not in ("WARP", "TOR", "PROXY", "NONE"):
         return False, "route must be WARP, TOR, PROXY or NONE", {}
     rotate = bool(payload.get("rotate"))
+    max_rotations, max_err = _parse_max_rotations(payload)
+    if max_err:
+        return False, max_err, {}
     desktop_flags = str(payload.get("desktop_flags", "")).strip()
     try:
         flags = shlex.split(desktop_flags) if desktop_flags and target == "DESKTOP" else []
@@ -685,8 +716,7 @@ def start_session(payload: dict) -> tuple[bool, str, dict]:
         return False, f"bad desktop flags: {exc}", {}
 
     args = build_args(target, route, rotate, flags)
-    env = os.environ.copy()
-    env["OCI_GUI"] = "1"
+    env = _session_env(max_rotations)
 
     with LOCK:
         SESSION.exit_code = None
@@ -694,8 +724,10 @@ def start_session(payload: dict) -> tuple[bool, str, dict]:
         SESSION.route = route
         SESSION.folder = folder
         SESSION.started = time.time()
+        SESSION.max_rotations = max_rotations
 
-    emit("gui", f"── {target} · {route} · {folder}" + (" · rotate" if rotate and route != "NONE" else ""))
+    emit("gui", f"── {target} · {route} · {folder}" + (" · rotate" if rotate and route != "NONE" else "")
+         + (f" · max-rotations={max_rotations}" if max_rotations is not None else ""))
 
     if target == "CLI":
         term = find_terminal()

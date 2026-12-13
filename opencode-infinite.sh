@@ -9,7 +9,7 @@
 #
 # Tested on Linux: bash 5.x, curl, node, opencode. Optional: warp-cli, tor, privoxy, jq.
 
-VERSION="linux-1.2.1"
+VERSION="linux-1.2.2"
 REPO="https://gitlab.com/jekooo/opencode-infinite"
 
 STATE_DIR="${OCI_STATE:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode-infinite}"
@@ -128,7 +128,7 @@ add_set RESUME_AUTO Watcher bool 1 "Resume with --auto (auto-approve tools)." ""
 add_set RESUME_TIMEOUT Watcher num 90 "Seconds before a silent resume counts as a dead route." "10:900"
 add_set WATCH_INTERVAL Watcher num 2 "Seconds between watcher log polls." "1:60"
 add_set RESUME_DELAY Watcher num 0 "Seconds to wait after rotating, before resuming/reopening." "0:300"
-add_set MAX_ROTATIONS Watcher num 0 "Stop the session after this many limit rotations. 0 = unlimited." "0:100"
+add_set MAX_ROTATIONS Watcher num 0 "Stop the session after this many limit rotations. 0 = unlimited. The GUI launch field / OCI_MAX_ROTATIONS env overrides it per run." "0:100"
 add_set NOTIFY_ON_LIMIT Watcher bool 0 "Send a desktop notification when a limit triggers a rotation." ""
 add_set ON_CLOSE Watcher enum ask "After OpenCode closes: ask, quit, or auto-rotate into a new session (resume)." "ask,quit,resume"
 add_set LOG_ENABLED Logs bool 1 "Write launcher.log." ""
@@ -153,6 +153,9 @@ load_cfg(){
   [[ $OC_EGRESS_DEFAULT =~ ^(ASK|WARP|TOR|PROXY|NONE)$ ]] || OC_EGRESS_DEFAULT=ASK
   [[ $OC_TARGET =~ ^(CLI|DESKTOP)$ ]] || OC_TARGET=CLI
   [[ $ON_CLOSE =~ ^(ask|quit|resume)$ ]] || ON_CLOSE=ask
+  if [ -n "${OCI_MAX_ROTATIONS:-}" ] && [[ $OCI_MAX_ROTATIONS =~ ^[0-9]+$ ]] && [ "$OCI_MAX_ROTATIONS" -le 100 ]; then
+    MAX_ROTATIONS=$OCI_MAX_ROTATIONS   # per-run override (GUI launch field / env), not saved
+  fi
 }
 
 log(){

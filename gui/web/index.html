@@ -80,6 +80,12 @@
             <input type="checkbox" id="rotate" class="switch" checked>
           </label>
 
+          <div class="field" id="maxRotField">
+            <span class="lbl">Max rotations <em>optional</em></span>
+            <input id="maxRotations" class="input mono" type="number" min="0" max="100" step="1" placeholder="blank = Settings value">
+            <span class="hint">Stop this session after N automatic limit rotations. 0 or blank = unlimited (or your Settings value).</span>
+          </div>
+
           <div class="field" id="flagsField">
             <span class="lbl">Desktop flags <em>optional</em></span>
             <input id="desktopFlags" class="input mono" spellcheck="false" placeholder="--ozone-platform=x11 --disable-gpu">
@@ -105,6 +111,7 @@
             <div><dt>Route</dt><dd id="mRoute">—</dd></div>
             <div><dt>Folder</dt><dd id="mFolder" class="mono trunc">—</dd></div>
             <div><dt>Started</dt><dd id="mStarted">—</dd></div>
+            <div><dt>Max rotations</dt><dd id="mMaxRot">—</dd></div>
             <div><dt>Exit code</dt><dd id="mExit">—</dd></div>
           </dl>
           <div class="hintbox" id="modeHint">Desktop sessions stream into the console. CLI sessions open in a terminal window.</div>

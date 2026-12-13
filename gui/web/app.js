@@ -165,7 +165,7 @@
   function updateSession(sess) {
     if (!sess) return;
     const key = [sess.running, sess.exit_code, sess.mode, sess.target, sess.route,
-      sess.folder, sess.started, sess.terminal].join('|');
+      sess.folder, sess.started, sess.terminal, sess.max_rotations].join('|');
     if (key === _sessKey) return;
     _sessKey = key;
     const was = S.running;
@@ -206,6 +206,8 @@
       $('#mFolder').title = sess.folder;
     }
     $('#mStarted').textContent = sess.started ? fmtDate(sess.started) : '—';
+    $('#mMaxRot').textContent = (sess.max_rotations === null || sess.max_rotations === undefined)
+      ? 'unlimited' : String(sess.max_rotations);
     $('#mExit').textContent = sess.exit_code === null || sess.exit_code === undefined ? '—' : sess.exit_code;
 
     if (S.running && !was) setView(S.view);
@@ -215,18 +217,22 @@
   async function start() {
     const folder = $('#folder').value.trim();
     if (!folder) { toast('Choose a working folder first.', true); return; }
+    const maxRotRaw = $('#maxRotations').value.trim();
+    const maxRotations = maxRotRaw === '' ? null : Math.max(0, parseInt(maxRotRaw, 10) || 0);
     const body = {
       folder,
       target: S.target,
       route: S.route,
       rotate: $('#rotate').checked && S.route !== 'NONE',
       desktop_flags: $('#desktopFlags').value.trim(),
+      max_rotations: maxRotations,
     };
     $('#startBtn').disabled = true;
     try {
       const r = await api('/api/start', body);
       updateSession(r.session);
       localStorage.setItem('oci.folder', folder);
+      localStorage.setItem('oci.maxRotations', maxRotRaw);
       toast(S.target === 'DESKTOP' ? 'Desktop session started.' : 'CLI session opened in a terminal.');
     } catch (e) {
       toast(e.message || 'Could not start the session.', true);
@@ -523,6 +529,9 @@
       $('#folder').value = savedFolder || S.default_folder || S.home || '';
       const savedFlags = localStorage.getItem('oci.flags');
       $('#desktopFlags').value = savedFlags !== null ? savedFlags : (st.desktop_flags || '');
+      const savedMaxRot = localStorage.getItem('oci.maxRotations');
+      $('#maxRotations').value = savedMaxRot !== null ? savedMaxRot
+        : ((S.settings.MAX_ROTATIONS && S.settings.MAX_ROTATIONS !== '0') ? S.settings.MAX_ROTATIONS : '');
       setTarget(S.target);
       syncRotate();
 

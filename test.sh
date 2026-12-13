@@ -332,6 +332,10 @@ env -u OCI_NO_MAIN PATH="$ROOT/fakebin3:$PATH" bash "$SCRIPT" --clear-notify >/d
 check "--clear-notify (GUI Stop path) dismisses by id" 'grep -q "CloseNotification 777" "$GDBUS_OUT" && [ ! -e "$STATE_DIR/limit-notify.id" ]'
 NOTIFY_ON_LIMIT=0
 
+# 18 OCI_MAX_ROTATIONS per-run override (GUI launch field) wins over config, invalid values ignored
+check "OCI_MAX_ROTATIONS overrides the saved setting for this run" 'export OCI_MAX_ROTATIONS=5; load_cfg; [ "$MAX_ROTATIONS" = 5 ]; rc=$?; unset OCI_MAX_ROTATIONS; load_cfg; [ "$MAX_ROTATIONS" = 0 ] && [ $rc = 0 ]'
+check "invalid OCI_MAX_ROTATIONS is ignored" 'export OCI_MAX_ROTATIONS=999; load_cfg; v=$MAX_ROTATIONS; unset OCI_MAX_ROTATIONS; load_cfg; [ "$v" = 0 ] && [ "$MAX_ROTATIONS" = 0 ]'
+
 echo
 echo "total=$total pass=$pass fail=$fail"
 [ "$fail" = 0 ]

@@ -9,7 +9,7 @@
 #
 # Tested on Linux: bash 5.x, curl, node, opencode. Optional: warp-cli, tor, privoxy, jq.
 
-VERSION="linux-1.2.0"
+VERSION="linux-1.2.1"
 REPO="https://gitlab.com/jekooo/opencode-infinite"
 
 STATE_DIR="${OCI_STATE:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode-infinite}"
@@ -18,6 +18,7 @@ LOG="$STATE_DIR/launcher.log"
 PID_DIR="$STATE_DIR/pids"
 OC_PID_FILE="$STATE_DIR/opencode.pid"
 LIMIT_FLAG="$STATE_DIR/limit.flag"
+NOTIFY_ID_FILE="$STATE_DIR/limit-notify.id"
 LAST_FOLDER="$STATE_DIR/last_folder"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/opencode"
 OC_LOG="$DATA_DIR/log/opencode.log"
@@ -950,7 +951,22 @@ START_ISO=""
 notify_limit(){
   [ "${NOTIFY_ON_LIMIT:-0}" = 1 ] || return 0
   command -v notify-send >/dev/null 2>&1 || return 0
-  notify-send -a "OpenCode Infinite" "OpenCode Infinite" "Limit hit — rotating the exit..." 2>/dev/null || true
+  local nid
+  nid=$(notify-send -p -a "OpenCode Infinite" "OpenCode Infinite" "Limit hit — rotating the exit..." 2>/dev/null) || true
+  [ -n "$nid" ] && printf '%s' "$nid" > "$NOTIFY_ID_FILE" 2>/dev/null
+  return 0
+}
+clear_notification(){ # dismiss the limit notification (GUI Stop button calls --clear-notify)
+  local id=""
+  [ -f "$NOTIFY_ID_FILE" ] && id=$(cat "$NOTIFY_ID_FILE" 2>/dev/null)
+  rm -f "$NOTIFY_ID_FILE" 2>/dev/null
+  [ -n "$id" ] || return 0
+  case $id in ''|*[!0-9]*) return 0 ;; esac
+  if command -v gdbus >/dev/null 2>&1; then
+    gdbus call --session --dest org.freedesktop.Notifications \
+      --object-path /org/freedesktop/Notifications \
+      --method org.freedesktop.Notifications.CloseNotification "$id" >/dev/null 2>&1 || true
+  fi
 }
 watch_log(){
   local pos=$1
@@ -1354,6 +1370,7 @@ OpenCode Infinite $VERSION (Linux)
   opencode-infinite.sh --rotate        rotate now on the default (or --preset) route and exit
   opencode-infinite.sh --settings-json print the settings schema and current values as JSON
   opencode-infinite.sh --rescan        force a fresh whole-PC scan for the CLI and desktop, print both paths, cache them
+  opencode-infinite.sh --clear-notify  dismiss the limit notification (used by the GUI Stop button)
   opencode-infinite.sh --version       print the version
   opencode-infinite.sh --help          this text
 
@@ -1364,7 +1381,7 @@ EOF
 
 main(){
   local opt_help=0 opt_auto=0 opt_status=0 opt_install=0 opt_warp=0 preset="" want_new_ip=0 run_mode=0 opt_target=""
-  local opt_json=0 opt_version=0 opt_rotate=0 opt_rescan=0
+  local opt_json=0 opt_version=0 opt_rotate=0 opt_rescan=0 opt_clear_notify=0
   local -a run_args=()
   while [ $# -gt 0 ]; do
     case $1 in
@@ -1382,6 +1399,7 @@ main(){
       --rotate) opt_rotate=1;;
       --settings-json) opt_json=1;;
       --rescan) opt_rescan=1;;
+      --clear-notify) opt_clear_notify=1;;
       --version) opt_version=1;;
       --) shift; run_args=("$@"); break;;
       -*) err "unknown option: $1 (try --help)"; exit 2;;
@@ -1391,6 +1409,7 @@ main(){
   done
 
   load_cfg
+  [ "$opt_clear_notify" = 1 ] && { clear_notification; exit 0; }
   [ -n "$opt_target" ] && OC_TARGET=$opt_target
   EGRESS=$OC_EGRESS_DEFAULT; [ "$EGRESS" = ASK ] && EGRESS=NONE
   find_opencode || true

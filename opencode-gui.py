@@ -753,7 +753,15 @@ def start_session(payload: dict) -> tuple[bool, str, dict]:
     return True, "", SESSION.snapshot()
 
 
+def _clear_limit_notification() -> None:  # Stop dismisses the limit popup, if one is up
+    try:
+        run_bash(["--clear-notify"], timeout=5)
+    except Exception:
+        pass
+
+
 def stop_session() -> tuple[bool, str]:
+    _clear_limit_notification()
     with LOCK:
         proc = SESSION.proc
         running = SESSION.running

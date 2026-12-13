@@ -308,6 +308,30 @@ ON_CLOSE=resume; : > "$ROOT/afterclose.out"
 check "ON_CLOSE=resume auto-reopens without a keypress" 'after_close "$ROOT/proj"; [ $? = 7 ] && grep -q resumed "$ROOT/afterclose.out"'
 ON_CLOSE=ask
 
+# 17 limit notification: id is remembered, Stop (--clear-notify) dismisses it
+mkdir -p "$ROOT/fakebin3"
+cat > "$ROOT/fakebin3/notify-send" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$NOTIFY_OUT"
+printf '4242\n'
+EOS
+cat > "$ROOT/fakebin3/gdbus" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GDBUS_OUT"
+EOS
+chmod +x "$ROOT/fakebin3/notify-send" "$ROOT/fakebin3/gdbus"
+export GDBUS_OUT="$ROOT/gdbus.out"; : > "$GDBUS_OUT"; : > "$NOTIFY_OUT"
+NOTIFY_ON_LIMIT=1; PATH="$ROOT/fakebin3:$PATH" notify_limit
+check "notify_limit remembers the notification id" '[ "$(cat "$STATE_DIR/limit-notify.id" 2>/dev/null)" = 4242 ]'
+PATH="$ROOT/fakebin3:$PATH" clear_notification
+check "clear_notification closes it by id and forgets it" 'grep -q "CloseNotification 4242" "$GDBUS_OUT" && [ ! -e "$STATE_DIR/limit-notify.id" ]'
+: > "$GDBUS_OUT"; PATH="$ROOT/fakebin3:$PATH" clear_notification
+check "clearing with nothing up is a no-op" '[ ! -s "$GDBUS_OUT" ]'
+printf '777' > "$STATE_DIR/limit-notify.id"
+env -u OCI_NO_MAIN PATH="$ROOT/fakebin3:$PATH" bash "$SCRIPT" --clear-notify >/dev/null 2>&1
+check "--clear-notify (GUI Stop path) dismisses by id" 'grep -q "CloseNotification 777" "$GDBUS_OUT" && [ ! -e "$STATE_DIR/limit-notify.id" ]'
+NOTIFY_ON_LIMIT=0
+
 echo
 echo "total=$total pass=$pass fail=$fail"
 [ "$fail" = 0 ]

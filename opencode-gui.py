@@ -965,6 +965,11 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "version": VERSION,
                     "home": str(Path.home()),
+                    "default_folder": (
+                        str(Path(SETTINGS["DEFAULT_FOLDER"]))
+                        if SETTINGS.get("DEFAULT_FOLDER") and Path(SETTINGS["DEFAULT_FOLDER"]).is_dir()
+                        else ""
+                    ),
                     "paths": {
                         "config": str(CONF),
                         "state": str(STATE_DIR),
@@ -1067,6 +1072,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, b"read error", "text/plain")
 
 
+def _default_port() -> int:  # GUI_PORT setting; 0 = random free port (--port still wins)
+    try:
+        p = int(SETTINGS.get("GUI_PORT") or 0)
+        return p if 0 <= p <= 65535 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
 def make_server(port: int = 0) -> ThreadingHTTPServer:
     httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     httpd.daemon_threads = True
@@ -1156,7 +1169,7 @@ def main() -> int:
     TAILER = Tailer()
     TAILER.start()
 
-    port = 0
+    port = _default_port()
     for i, arg in enumerate(sys.argv):
         if arg == "--port" and i + 1 < len(sys.argv):
             try:

@@ -41,6 +41,18 @@ UPDATE_REPO_URL=""         # GitHub repo (or direct .tar.gz) for GUI app updates
 UPDATE_BRANCH=main         # branch tracked when UPDATE_REPO_URL is a GitHub repo
 UPDATE_CHECK=1             # check the remote VERSION on every GUI launch
 UPDATE_TIMEOUT=15          # seconds before an update attempt gives up and launches the installed copy
+CLI_FLAGS=""               # extra arguments always passed to the CLI (word-split, no quoting)
+DESKTOP_FLAGS=""           # extra arguments always passed to the desktop app (word-split, no quoting)
+DEFAULT_FOLDER=""          # folder auto/GUI sessions start in; empty = last folder, then $HOME
+GUI_PORT=0                 # GUI API port; 0 = random free port (applies next GUI start)
+TRACE_URL="https://www.cloudflare.com/cdn-cgi/trace"  # URL whose response provides exit ip/loc
+GATEWAY_URL="https://opencode.ai/"                    # URL probed to confirm a route reaches the gateway
+TRACE_TIMEOUT=5            # seconds for trace/gateway probes
+WATCH_INTERVAL=2           # seconds between watcher log polls
+RESUME_DELAY=0             # seconds to wait after rotating before resuming/reopening
+MAX_ROTATIONS=0            # stop after this many limit rotations in one session; 0 = unlimited
+NOTIFY_ON_LIMIT=0          # also send a desktop notification when a limit triggers a rotation
+LOG_MAX_KB=0               # trim launcher.log to the last 1000 lines past this size (KB); 0 = unlimited
 PROXY_PORT=40000
 WARP_WAIT=20
 WARP_CALL_TIMEOUT=15
@@ -81,11 +93,18 @@ add_set UPDATE_REPO_URL App text "" "GitHub repo (or direct .tar.gz URL) opencod
 add_set UPDATE_BRANCH App text main "Branch of UPDATE_REPO_URL to track for updates." ""
 add_set UPDATE_CHECK App bool 1 "Check for app updates on every GUI launch (VERSION check; re-downloads only when it changed)." ""
 add_set UPDATE_TIMEOUT App num 15 "Seconds before an update check/download attempt gives up and launches the installed copy." "1:300"
+add_set CLI_FLAGS App text "" "Extra arguments always passed to the opencode CLI on launch (plain words, no quoting)." ""
+add_set DESKTOP_FLAGS App text "" "Extra arguments always passed to the desktop app on launch (plain words, no quoting)." ""
+add_set DEFAULT_FOLDER App text "" "Folder sessions start in. Empty = last used folder, then home." ""
+add_set GUI_PORT App num 0 "Local API port for the GUI. 0 = random free port. Applies on next GUI start." "0:65535"
 add_set OC_EGRESS_DEFAULT Connection enum ASK "Route used for OpenCode. ASK = pick at each start." "ASK,WARP,TOR,PROXY,NONE"
 add_set PROXY_PORT Connection num 40000 "Local port of the WARP proxy." "1:65535"
 add_set WARP_WAIT Connection num 20 "Seconds to wait for a new route to answer." "1:120"
 add_set WARP_CALL_TIMEOUT Connection num 15 "Seconds one warp-cli call may take." "5:300"
 add_set WARP_FAST Connection bool 1 "Quick reconnect before a slow re-registration." ""
+add_set TRACE_URL Connection text "https://www.cloudflare.com/cdn-cgi/trace" "URL probed for the exit IP/country (must answer with ip=/loc= lines)." ""
+add_set GATEWAY_URL Connection text "https://opencode.ai/" "URL probed to confirm a rotated route can reach the gateway." ""
+add_set TRACE_TIMEOUT Connection num 5 "Seconds allowed for each trace/gateway probe." "1:60"
 add_set TOR_SOCKS_PORT Tor num 9050 "Tor SOCKS port." "1:65535"
 add_set TOR_HTTP_PORT Tor num 8118 "Local HTTP bridge port in front of Tor." "1:65535"
 add_set TOR_BOOTSTRAP_WAIT Tor num 120 "Seconds to wait for Tor to bootstrap." "30:900"
@@ -97,7 +116,7 @@ add_set PROXY_CACHE_TTL Proxies num 600 "Seconds a cached good proxy stays warm.
 add_set STATIC_PROXY Proxies text "" "Fixed/rotating proxy URL (e.g. http://user:pass@host:port). Empty = off." ""
 add_set ROTATE_TRIES_MAX Rotation num 4 "Rotation attempts per round." "1:20"
 add_set ROTATE_COOLDOWN Rotation num 10 "Seconds between rotation attempts." "0:300"
-add_set TARGET_COUNTRY Rotation text "" "Keep rotating until the exit is in this country (e.g. DE)." ""
+add_set TARGET_COUNTRY Rotation text "" "Keep rotating until the exit is in this country. Comma-separated list allowed (e.g. DE,NL)." ""
 add_set TARGET_PREFIX Rotation text "" "Keep rotating until the exit IP starts with this (e.g. 104.28)." ""
 add_set TARGET_TRIES Rotation num 1 "New IPs requested in one hunt." "1:100"
 add_set TARGET_MINUTES Rotation num 15 "Minutes one hunt may take." "1:240"
@@ -106,8 +125,13 @@ add_set WATCH Watcher bool 1 "Watch the OpenCode log and rotate on a limit." ""
 add_set RESUME_MSG Watcher text continue "Message sent to resume the chat." ""
 add_set RESUME_AUTO Watcher bool 1 "Resume with --auto (auto-approve tools)." ""
 add_set RESUME_TIMEOUT Watcher num 90 "Seconds before a silent resume counts as a dead route." "10:900"
-add_set ON_CLOSE Watcher enum ask "After OpenCode closes: ask, or quit." "ask,quit"
+add_set WATCH_INTERVAL Watcher num 2 "Seconds between watcher log polls." "1:60"
+add_set RESUME_DELAY Watcher num 0 "Seconds to wait after rotating, before resuming/reopening." "0:300"
+add_set MAX_ROTATIONS Watcher num 0 "Stop the session after this many limit rotations. 0 = unlimited." "0:100"
+add_set NOTIFY_ON_LIMIT Watcher bool 0 "Send a desktop notification when a limit triggers a rotation." ""
+add_set ON_CLOSE Watcher enum ask "After OpenCode closes: ask, quit, or auto-rotate into a new session (resume)." "ask,quit,resume"
 add_set LOG_ENABLED Logs bool 1 "Write launcher.log." ""
+add_set LOG_MAX_KB Logs num 0 "Trim launcher.log to its last 1000 lines once it passes this size (KB). 0 = unlimited." "0:102400"
 
 # ---------------------------------------------------------------- config
 cfg_get(){ grep -q "^$1=" "$CONF" 2>/dev/null && sed -n "s/^$1=//p" "$CONF" | tail -n1 || printf '%s' "$2"; }
@@ -127,12 +151,18 @@ load_cfg(){
   done
   [[ $OC_EGRESS_DEFAULT =~ ^(ASK|WARP|TOR|PROXY|NONE)$ ]] || OC_EGRESS_DEFAULT=ASK
   [[ $OC_TARGET =~ ^(CLI|DESKTOP)$ ]] || OC_TARGET=CLI
-  [[ $ON_CLOSE =~ ^(ask|quit)$ ]] || ON_CLOSE=ask
+  [[ $ON_CLOSE =~ ^(ask|quit|resume)$ ]] || ON_CLOSE=ask
 }
 
 log(){
   [ "${LOG_ENABLED:-1}" = 1 ] || return 0
   printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG" 2>/dev/null
+  if [ -n "${LOG_MAX_KB:-0}" ] && [ "$LOG_MAX_KB" != 0 ]; then
+    local sz; sz=$(stat -c%s "$LOG" 2>/dev/null || echo 0)
+    if [ "$sz" -gt $(( LOG_MAX_KB * 1024 )) ]; then
+      tail -n 1000 "$LOG" > "$LOG.trim.$$" 2>/dev/null && mv "$LOG.trim.$$" "$LOG"
+    fi
+  fi
 }
 
 # ---------------------------------------------------------------- ui
@@ -569,7 +599,7 @@ ROUTE_NAME=""
 
 curl_trace(){
   local a=(); [ -n "$ROUTE_URL" ] && a=(-x "$ROUTE_URL")
-  curl -s -m "${TRACE_TIMEOUT:-5}" "${a[@]}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null
+  curl -s -m "${TRACE_TIMEOUT:-5}" "${a[@]}" "${TRACE_URL:-https://www.cloudflare.com/cdn-cgi/trace}" 2>/dev/null
 }
 route_ip(){ curl_trace | sed -n 's/^ip=//p'; }
 route_country(){ curl_trace | sed -n 's/^loc=//p'; }
@@ -580,7 +610,7 @@ port_wait(){ local i; for ((i=0; i<$3; i++)); do port_open "$1" && [ "$2" = up ]
 gateway_ok(){ # the route must also complete a TLS handshake with the model gateway
   local a=() code
   [ -n "$ROUTE_URL" ] && a=(-x "$ROUTE_URL")
-  code=$(curl -s -o /dev/null -m "${TRACE_TIMEOUT:-5}" -w '%{http_code}' "${a[@]}" https://opencode.ai/ 2>/dev/null)
+  code=$(curl -s -o /dev/null -m "${TRACE_TIMEOUT:-5}" -w '%{http_code}' "${a[@]}" "${GATEWAY_URL:-https://opencode.ai/}" 2>/dev/null)
   case $code in 2*|3*|401|403|404) return 0;; *) log "gateway probe: HTTP ${code:-000}"; return 1;; esac
 }
 
@@ -779,7 +809,7 @@ PROXY_CACHE="$STATE_DIR/proxies.good"
 
 proxy_probe(){ # $1 = host:port ; 0 if it answers the trace through the proxy
   local t
-  t=$(curl -s -m "$PROXY_PROBE_TIMEOUT" -x "http://$1" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)
+  t=$(curl -s -m "$PROXY_PROBE_TIMEOUT" -x "http://$1" "${TRACE_URL:-https://www.cloudflare.com/cdn-cgi/trace}" 2>/dev/null)
   printf '%s' "$t" | grep -q '^ip='
 }
 export -f proxy_probe 2>/dev/null || true
@@ -868,7 +898,10 @@ egress_rotate(){
 
 target_match(){
   local ip=$1 cc=$2
-  [ -z "$TARGET_COUNTRY" ] || [ "${cc^^}" = "${TARGET_COUNTRY^^}" ] || return 1
+  if [ -n "$TARGET_COUNTRY" ]; then
+    [ -n "$cc" ] || return 1
+    case ",${TARGET_COUNTRY^^}," in *",${cc^^},"*) ;; *) return 1 ;; esac
+  fi
   [ -z "$TARGET_PREFIX" ] || [[ $ip == "$TARGET_PREFIX"* ]] || return 1
 }
 
@@ -914,9 +947,14 @@ PAT_LIMIT='usage limit|out of usage|insufficient credits|payment required|free u
 PAT_TLS='ssl handshake|net_error|certificate verify failed|err_cert|unexpected eof while reading'
 
 START_ISO=""
+notify_limit(){
+  [ "${NOTIFY_ON_LIMIT:-0}" = 1 ] || return 0
+  command -v notify-send >/dev/null 2>&1 || return 0
+  notify-send -a "OpenCode Infinite" "OpenCode Infinite" "Limit hit — rotating the exit..." 2>/dev/null || true
+}
 watch_log(){
   local pos=$1
-  while sleep 2; do
+  while sleep "${WATCH_INTERVAL:-2}"; do
     [ -s "$OC_PID_FILE" ] || continue
     [ -f "$OC_LOG" ] || continue
     local size; size=$(stat -c%s "$OC_LOG" 2>/dev/null || echo 0)
@@ -960,7 +998,9 @@ session(){
   find_opencode 1 || { err "opencode was not found, even after a whole-PC scan. Install it, set CLI_BIN in Settings (App), or run --rescan."; return 1; }
   oc_standalone_supported && STANDALONE=(--standalone) || STANDALONE=()
   printf '%s' "$folder" > "$LAST_FOLDER" 2>/dev/null || true
-  local rc r wpid cont=""
+  local rc r wpid cont="" rotations=0
+  local -a cli_extra=()
+  [ -n "${CLI_FLAGS:-}" ] && read -r -a cli_extra <<< "$CLI_FLAGS"
   while :; do
     rm -f "$LIMIT_FLAG"
     START_ISO=$(date -u +%Y-%m-%dT%H:%M:%S)
@@ -972,7 +1012,7 @@ session(){
     fi
     apply_proxy_env
     log "opencode start folder=$folder egress=$EGRESS route=${ROUTE_URL:-direct}"
-    ( cd "$folder" && printf '%s' "$BASHPID" > "$OC_PID_FILE" && exec "$OC_BIN" "${STANDALONE[@]}" ${cont:+--continue} "$@" )
+    ( cd "$folder" && printf '%s' "$BASHPID" > "$OC_PID_FILE" && exec "$OC_BIN" "${STANDALONE[@]}" "${cli_extra[@]}" ${cont:+--continue} "$@" )
     rc=$?
     [ -n "$wpid" ] && kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null; wpid=""
     : > "$OC_PID_FILE"
@@ -981,8 +1021,16 @@ session(){
     if [ -f "$LIMIT_FLAG" ]; then
       rm -f "$LIMIT_FLAG"
       [ "$EGRESS" = NONE ] && { warn "limit hit on a direct connection. Pick an egress to rotate."; return 1; }
+      rotations=$((rotations+1))
+      if [ -n "${MAX_ROTATIONS:-0}" ] && [ "$MAX_ROTATIONS" != 0 ] && [ "$rotations" -gt "$MAX_ROTATIONS" ]; then
+        warn "rotation limit reached (MAX_ROTATIONS=$MAX_ROTATIONS) — stopping."
+        log "max rotations reached limit=$MAX_ROTATIONS"
+        return 1
+      fi
+      notify_limit
       warn "limit hit — rotating the exit and resuming the chat..."
       egress_new || return 1
+      [ -n "${RESUME_DELAY:-0}" ] && [ "$RESUME_DELAY" != 0 ] && sleep "$RESUME_DELAY"
       resume_chat "$folder"; r=$?
       if [ "$r" = 2 ] || [ "$r" = 124 ]; then warn "the new route is limited or silent too; rotating again."; cont=1; continue; fi
       [ "$r" = 0 ] || warn "resume exited $r; opening the chat anyway."
@@ -999,7 +1047,9 @@ session_desktop(){
   local folder=$1; shift
   resolve_target || { err "opencode-desktop was not found, even after a whole-PC scan. Set DESKTOP_BIN in Settings (App) or run --rescan."; return 1; }
   printf '%s' "$folder" > "$LAST_FOLDER" 2>/dev/null || true
-  local rc wpid saved_log=$OC_LOG
+  local rc wpid saved_log=$OC_LOG rotations=0
+  local -a desktop_extra=()
+  [ -n "${DESKTOP_FLAGS:-}" ] && read -r -a desktop_extra <<< "$DESKTOP_FLAGS"
   [ -n "$DESKTOP_LOG" ] && OC_LOG=$DESKTOP_LOG
   while :; do
     rm -f "$LIMIT_FLAG"
@@ -1012,7 +1062,7 @@ session_desktop(){
     fi
     apply_proxy_env
     log "desktop start folder=$folder egress=$EGRESS route=${ROUTE_URL:-direct}"
-    ( cd "$folder" && printf '%s' "$BASHPID" > "$OC_PID_FILE" && exec "${TARGET_CMD[@]}" "$@" )
+    ( cd "$folder" && printf '%s' "$BASHPID" > "$OC_PID_FILE" && exec "${TARGET_CMD[@]}" "${desktop_extra[@]}" "$@" )
     rc=$?
     [ -n "$wpid" ] && kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null; wpid=""
     : > "$OC_PID_FILE"
@@ -1022,8 +1072,16 @@ session_desktop(){
       rm -f "$LIMIT_FLAG"
       OC_LOG=$saved_log
       [ "$EGRESS" = NONE ] && { warn "limit hit on a direct connection. Pick an egress to rotate."; return 1; }
+      rotations=$((rotations+1))
+      if [ -n "${MAX_ROTATIONS:-0}" ] && [ "$MAX_ROTATIONS" != 0 ] && [ "$rotations" -gt "$MAX_ROTATIONS" ]; then
+        warn "rotation limit reached (MAX_ROTATIONS=$MAX_ROTATIONS) — stopping."
+        log "max rotations reached limit=$MAX_ROTATIONS"
+        return 1
+      fi
+      notify_limit
       warn "limit hit — rotating the exit and reopening the desktop app..."
       egress_new || return 1
+      [ -n "${RESUME_DELAY:-0}" ] && [ "$RESUME_DELAY" != 0 ] && sleep "$RESUME_DELAY"
       [ -n "$DESKTOP_LOG" ] && OC_LOG=$DESKTOP_LOG
       continue
     fi
@@ -1037,6 +1095,10 @@ session_desktop(){
 after_close(){
   local folder=$1 k
   [ "$ON_CLOSE" = quit ] && return 1
+  if [ "$ON_CLOSE" = resume ]; then
+    egress_new || return 1
+    session "$folder"; return $?
+  fi
   warn "OpenCode closed. r = new IP and resume   q = quit"
   IFS= read -rsn1 k 2>/dev/null || return 1
   [[ ${k,,} == r ]] || return 1
@@ -1156,7 +1218,9 @@ auto_run(){
   esac
   EGRESS=$first
   [ "$EGRESS" != NONE ] && { egress_new || return 1; }
-  local folder; folder=$(cat "$LAST_FOLDER" 2>/dev/null || true); [ -d "$folder" ] || folder=$HOME
+  local folder=""
+  if [ -n "${DEFAULT_FOLDER:-}" ] && [ -d "$DEFAULT_FOLDER" ]; then folder=$DEFAULT_FOLDER
+  else folder=$(cat "$LAST_FOLDER" 2>/dev/null || true); [ -d "$folder" ] || folder=$HOME; fi
   session "$folder"
 }
 

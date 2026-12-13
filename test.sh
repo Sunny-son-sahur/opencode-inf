@@ -251,6 +251,63 @@ check "failed download still launches the installed copy" 'printf %s "$out" | gr
 out=$(OCI_UPDATE_REPO_URL="https://github.com/nobody/nope-nope" OCI_UPDATE_TIMEOUT=2 UENV bash "$ROOT/homeU/.opencode-inf/opencode-gui.sh" 2>&1)
 check "failed GitHub version check still launches the installed copy" 'printf %s "$out" | grep -q "update check failed" && printf %s "$out" | grep -qF "stub python3: $ROOT/homeU/.opencode-inf/opencode-gui.py"'
 
+# 16 new options: multi-country target, log trim, flags plumbing, rotation cap, on-close resume, notify
+check "settings-json exposes the new options" 'env -u OCI_NO_MAIN bash "$SCRIPT" --settings-json 2>/dev/null | grep -q "\"key\":\"MAX_ROTATIONS\"" && env -u OCI_NO_MAIN bash "$SCRIPT" --settings-json 2>/dev/null | grep -q "\"key\":\"TRACE_URL\""'
+TARGET_COUNTRY="DE,NL"; TARGET_PREFIX=""
+check "target_match accepts any country in the list" 'target_match 1.2.3.4 NL && target_match 1.2.3.4 de && ! target_match 1.2.3.4 US'
+TARGET_COUNTRY=; TARGET_PREFIX=
+OC_IDX=$(idx_of ON_CLOSE)
+check "ON_CLOSE accepts resume" 'valid_val "$OC_IDX" resume && ! valid_val "$OC_IDX" bogus'
+LOG_MAX_KB=1
+for i in $(seq 1 1500); do log "trimtest $i"; done
+check "LOG_MAX_KB trims launcher.log" '[ "$(wc -l < "$LOG")" -le 1005 ] && tail -n 1 "$LOG" | grep -q "trimtest 1500"'
+LOG_MAX_KB=0
+mkdir -p "$ROOT/fakebin2"
+cat > "$ROOT/fakebin2/notify-send" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$NOTIFY_OUT"
+EOS
+chmod +x "$ROOT/fakebin2/notify-send"
+export NOTIFY_OUT="$ROOT/notify.out"; : > "$NOTIFY_OUT"
+NOTIFY_ON_LIMIT=1; PATH="$ROOT/fakebin2:$PATH" notify_limit
+check "NOTIFY_ON_LIMIT sends a notification" 'grep -q "Limit hit" "$NOTIFY_OUT"'
+NOTIFY_ON_LIMIT=0
+mkdir -p "$ROOT/bincli"
+cat > "$ROOT/bincli/opencode" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$CLI_ARGS_OUT"
+exit 0
+EOS
+cat > "$ROOT/bin/fake-desktop" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$DESKTOP_ARGS_OUT"
+exit 0
+EOS
+chmod +x "$ROOT/bincli/opencode" "$ROOT/bin/fake-desktop"
+export CLI_ARGS_OUT="$ROOT/cli-args.txt" DESKTOP_ARGS_OUT="$ROOT/desktop-args.txt"
+CLI_FLAGS="--fake-one --fake-two=2"; EGRESS=NONE; WATCH=0; OC_BIN="$ROOT/bincli/opencode"
+check "CLI_FLAGS reach the CLI" 'session "$ROOT/proj" tail-arg && grep -qx -- "--fake-one" "$CLI_ARGS_OUT" && grep -qx -- "--fake-two=2" "$CLI_ARGS_OUT" && grep -qx "tail-arg" "$CLI_ARGS_OUT"'
+CLI_FLAGS=""; OC_BIN=""; EGRESS=PROXY; WATCH=1
+DESKTOP_FLAGS="--fake-desk=1"; DESKTOP_BIN="$ROOT/bin/fake-desktop"; DESKTOP_CMD=(); OC_TARGET=DESKTOP
+check "DESKTOP_FLAGS reach the desktop app" 'session_desktop "$ROOT/proj" desk-tail && grep -qx -- "--fake-desk=1" "$DESKTOP_ARGS_OUT" && grep -qx "desk-tail" "$DESKTOP_ARGS_OUT"'
+DESKTOP_FLAGS=""; DESKTOP_BIN=""; DESKTOP_CMD=(); OC_TARGET=CLI
+mkdir -p "$ROOT/binlimit"
+cat > "$ROOT/binlimit/opencode" <<'EOS'
+#!/usr/bin/env bash
+printf 'timestamp=%s.000Z level=ERROR message="free usage limit reached"\n' "$(date -u +%Y-%m-%dT%H:%M:%S)" >> "$LLOG"
+sleep 6
+exit 0
+EOS
+chmod +x "$ROOT/binlimit/opencode"
+OC_BIN="$ROOT/binlimit/opencode"; EGRESS=PROXY; MAX_ROTATIONS=1; RESUME_DELAY=0
+resume_chat(){ return 2; }
+check "MAX_ROTATIONS stops a limit loop" '! session "$ROOT/proj"'
+MAX_ROTATIONS=0; OC_BIN=""
+session(){ printf 'resumed\n' >> "$ROOT/afterclose.out"; return 7; }
+ON_CLOSE=resume; : > "$ROOT/afterclose.out"
+check "ON_CLOSE=resume auto-reopens without a keypress" 'after_close "$ROOT/proj"; [ $? = 7 ] && grep -q resumed "$ROOT/afterclose.out"'
+ON_CLOSE=ask
+
 echo
 echo "total=$total pass=$pass fail=$fail"
 [ "$fail" = 0 ]

@@ -520,7 +520,7 @@
       setRoute(route);
 
       const savedFolder = localStorage.getItem('oci.folder');
-      $('#folder').value = savedFolder || S.home || '';
+      $('#folder').value = savedFolder || S.default_folder || S.home || '';
       const savedFlags = localStorage.getItem('oci.flags');
       $('#desktopFlags').value = savedFlags !== null ? savedFlags : (st.desktop_flags || '');
       setTarget(S.target);

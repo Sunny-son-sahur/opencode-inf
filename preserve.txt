@@ -1,0 +1,8 @@
+# Files listed here (one per line, path relative to ~/.opencode-inf/,
+# globs allowed) are never overwritten or deleted by remote updates.
+# Delete a line to start receiving updates for that file again.
+# Anything you edit that is NOT listed here is also kept automatically
+# if its contents differ from what the installer last wrote.
+image.png
+gui/image.png
+config.env

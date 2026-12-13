@@ -1,0 +1,6 @@
+# Keep GitHub branch archives (what opencode-gui.sh downloads) lean:
+upstream export-ignore
+test.sh export-ignore
+__pycache__ export-ignore
+.gitignore export-ignore
+.gitattributes export-ignore

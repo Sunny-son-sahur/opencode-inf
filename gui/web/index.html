@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenCode Infinite</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="frame">
+  <aside class="rail">
+    <div class="brand">
+      <div class="mark">∞</div>
+      <div class="brand-txt"><b>OPENCODE</b><span>INFINITE</span></div>
+    </div>
+    <nav class="nav" id="nav">
+      <button class="nav-item active" data-view="launch"><span class="ni">▸</span>Launch</button>
+      <button class="nav-item" data-view="status"><span class="ni">◈</span>Status</button>
+      <button class="nav-item" data-view="settings"><span class="ni">≡</span>Settings</button>
+      <button class="nav-item" data-view="logs"><span class="ni">◫</span>Logs</button>
+    </nav>
+    <div class="rail-foot">
+      <span class="dot" id="railDot"></span>
+      <span id="railState">idle</span>
+      <span class="ver mono" id="version">—</span>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="titles">
+        <div class="eyebrow" id="eyebrow">SESSION CONTROL</div>
+        <h1 id="pageTitle">Launch</h1>
+      </div>
+      <div class="top-actions">
+        <span class="pill idle" id="statePill"><i></i><span>idle</span></span>
+      </div>
+    </header>
+
+    <section class="view active" id="view-launch">
+      <div class="launch-grid">
+        <div class="panel run-panel">
+          <div class="panel-head">
+            <h2>Run a session</h2>
+            <p>Point the launcher at a folder, then pick the front-end and egress.</p>
+          </div>
+
+          <div class="field">
+            <span class="lbl">Working folder</span>
+            <div class="row">
+              <input id="folder" class="input mono" spellcheck="false" autocomplete="off" placeholder="/home/you/project">
+              <button class="btn ghost" id="browseBtn">Browse</button>
+            </div>
+          </div>
+
+          <div class="two">
+            <div class="field">
+              <span class="lbl">Front-end</span>
+              <div class="seg" id="segTarget">
+                <button data-val="CLI">CLI</button>
+                <button data-val="DESKTOP">Desktop</button>
+              </div>
+            </div>
+            <div class="field">
+              <span class="lbl">Route</span>
+              <div class="seg" id="segRoute">
+                <button data-val="WARP">WARP</button>
+                <button data-val="TOR">TOR</button>
+                <button data-val="PROXY">PROXY</button>
+                <button data-val="NONE">NONE</button>
+              </div>
+            </div>
+          </div>
+
+          <label class="switchrow" id="rotateRow">
+            <span class="switch-copy">
+              <span class="lbl">New exit IP before start</span>
+              <span class="hint">Rotate the route and confirm a fresh address first.</span>
+            </span>
+            <input type="checkbox" id="rotate" class="switch" checked>
+          </label>
+
+          <div class="field" id="flagsField">
+            <span class="lbl">Desktop flags <em>optional</em></span>
+            <input id="desktopFlags" class="input mono" spellcheck="false" placeholder="--ozone-platform=x11 --disable-gpu">
+            <div class="flag-row">
+              <span class="hint">Appended to the desktop binary. Use this for the Wayland/Vulkan warning.</span>
+              <button class="btn tiny ghost" id="waylandFix" type="button">Apply Wayland/Vulkan fix</button>
+            </div>
+          </div>
+
+          <div class="actions">
+            <button class="btn primary big" id="startBtn">Start session</button>
+            <button class="btn outline big" id="stopBtn" disabled>Stop</button>
+          </div>
+        </div>
+
+        <div class="panel meta-panel">
+          <div class="panel-head">
+            <h2>Session</h2>
+            <p>Live state of the current run.</p>
+          </div>
+          <dl class="meta">
+            <div><dt>Front-end</dt><dd id="mTarget">—</dd></div>
+            <div><dt>Route</dt><dd id="mRoute">—</dd></div>
+            <div><dt>Folder</dt><dd id="mFolder" class="mono trunc">—</dd></div>
+            <div><dt>Started</dt><dd id="mStarted">—</dd></div>
+            <div><dt>Exit code</dt><dd id="mExit">—</dd></div>
+          </dl>
+          <div class="hintbox" id="modeHint">Desktop sessions stream into the console. CLI sessions open in a terminal window.</div>
+          <div class="side-foot mono" id="scriptPath">—</div>
+        </div>
+      </div>
+
+      <div class="panel console-panel">
+        <div class="panel-head row-head">
+          <div>
+            <h2>Console</h2>
+            <p id="consoleSub">Launcher output and session log.</p>
+          </div>
+          <div class="console-tools">
+            <label class="mini"><input type="checkbox" id="autoscroll" checked> auto-scroll</label>
+            <button class="btn tiny ghost" id="clearBtn">Clear</button>
+          </div>
+        </div>
+        <pre id="console" class="console"></pre>
+      </div>
+    </section>
+
+    <section class="view" id="view-status">
+      <div class="cards">
+        <div class="panel card">
+          <div class="card-top"><span class="k">Front-end</span><span class="badge" id="sfKind">—</span></div>
+          <div class="big mono trunc" id="sfPath">—</div>
+          <div class="card-sub" id="sfSub">Selected target and resolved binary.</div>
+          <button class="btn tiny ghost" id="sfToggle">Switch target</button>
+        </div>
+        <div class="panel card">
+          <div class="card-top"><span class="k">Current exit</span><span class="badge" id="sfExitBadge">—</span></div>
+          <div class="big mono" id="sfExit">—</div>
+          <div class="card-sub">Public IP seen through the active route.</div>
+          <button class="btn tiny ghost" id="rotateBtn">Rotate now</button>
+        </div>
+        <div class="panel card">
+          <div class="card-top"><span class="k">Routes</span><span class="badge" id="sfRoutesBadge">—</span></div>
+          <div class="routes" id="sfRoutes"></div>
+          <div class="card-sub">Installed tools on this machine.</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head row-head">
+          <div><h2>Paths</h2><p>Where the launcher keeps its state.</p></div>
+          <button class="btn ghost" id="refreshStatus">Refresh</button>
+        </div>
+        <dl class="meta wide">
+          <div><dt>Config</dt><dd class="mono trunc" id="pConfig">—</dd></div>
+          <div><dt>State</dt><dd class="mono trunc" id="pState">—</dd></div>
+          <div><dt>Launcher log</dt><dd class="mono trunc" id="pLog">—</dd></div>
+          <div><dt>Script</dt><dd class="mono trunc" id="pScript">—</dd></div>
+        </dl>
+        <pre class="console raw" id="statusRaw">Run Refresh to probe the routes and current exit.</pre>
+      </div>
+    </section>
+
+    <section class="view" id="view-settings">
+      <div class="panel">
+        <div class="panel-head row-head">
+          <div><h2>Settings</h2><p>Stored in <span class="mono" id="cfgPath">—</span></p></div>
+          <div class="console-tools">
+            <button class="btn tiny ghost" id="reloadSettings">Reload</button>
+          </div>
+        </div>
+        <div id="settingsForm" class="settings-form"></div>
+      </div>
+    </section>
+
+    <section class="view" id="view-logs">
+      <div class="panel">
+        <div class="panel-head row-head">
+          <div><h2>Launcher log</h2><p class="mono" id="logPath">—</p></div>
+          <div class="console-tools">
+            <button class="btn tiny ghost" id="refreshLog">Refresh</button>
+          </div>
+        </div>
+        <pre class="console tall" id="logView"></pre>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="modal" class="modal hidden" aria-hidden="true">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3>Choose folder</h3>
+      <button class="btn tiny ghost" id="modalClose">Close</button>
+    </div>
+    <div class="modal-path mono" id="modalPath">—</div>
+    <div class="modal-list" id="modalList"></div>
+    <div class="modal-foot">
+      <button class="btn ghost" id="modalUp">Up</button>
+      <button class="btn primary" id="modalPick">Use this folder</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>

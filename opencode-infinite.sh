@@ -9,7 +9,7 @@
 #
 # Tested on Linux: bash 5.x, curl, node, opencode. Optional: warp-cli, tor, privoxy, jq.
 
-VERSION="linux-1.2.2"
+VERSION="linux-1.2.3"
 REPO="https://gitlab.com/jekooo/opencode-infinite"
 
 STATE_DIR="${OCI_STATE:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode-infinite}"
@@ -51,9 +51,11 @@ GATEWAY_URL="https://opencode.ai/"                    # URL probed to confirm a 
 TRACE_TIMEOUT=5            # seconds for trace/gateway probes
 WATCH_INTERVAL=2           # seconds between watcher log polls
 RESUME_DELAY=0             # seconds to wait after rotating before resuming/reopening
+RESUME_MAX_TRIES=3         # consecutive still-limited desktop resumes before reopening anyway; 0 = unlimited
 MAX_ROTATIONS=0            # stop after this many limit rotations in one session; 0 = unlimited
 NOTIFY_ON_LIMIT=0          # also send a desktop notification when a limit triggers a rotation
 LOG_MAX_KB=0               # trim launcher.log to the last 1000 lines past this size (KB); 0 = unlimited
+CLEAR_LOG_ON_CLOSE=1       # delete launcher.log when a session closes (fresh log next launch)
 PROXY_PORT=40000
 WARP_WAIT=20
 WARP_CALL_TIMEOUT=15
@@ -128,11 +130,13 @@ add_set RESUME_AUTO Watcher bool 1 "Resume with --auto (auto-approve tools)." ""
 add_set RESUME_TIMEOUT Watcher num 90 "Seconds before a silent resume counts as a dead route." "10:900"
 add_set WATCH_INTERVAL Watcher num 2 "Seconds between watcher log polls." "1:60"
 add_set RESUME_DELAY Watcher num 0 "Seconds to wait after rotating, before resuming/reopening." "0:300"
+add_set RESUME_MAX_TRIES Watcher num 3 "Consecutive still-limited desktop resumes to try before reopening anyway. 0 = unlimited." "0:20"
 add_set MAX_ROTATIONS Watcher num 0 "Stop the session after this many limit rotations. 0 = unlimited. The GUI launch field / OCI_MAX_ROTATIONS env overrides it per run." "0:100"
 add_set NOTIFY_ON_LIMIT Watcher bool 0 "Send a desktop notification when a limit triggers a rotation." ""
 add_set ON_CLOSE Watcher enum ask "After OpenCode closes: ask, quit, or auto-rotate into a new session (resume)." "ask,quit,resume"
 add_set LOG_ENABLED Logs bool 1 "Write launcher.log." ""
 add_set LOG_MAX_KB Logs num 0 "Trim launcher.log to its last 1000 lines once it passes this size (KB). 0 = unlimited." "0:102400"
+add_set CLEAR_LOG_ON_CLOSE Logs bool 1 "Delete launcher.log when a session closes, so the next launch starts with a fresh log." ""
 
 # ---------------------------------------------------------------- config
 cfg_get(){ grep -q "^$1=" "$CONF" 2>/dev/null && sed -n "s/^$1=//p" "$CONF" | tail -n1 || printf '%s' "$2"; }
@@ -146,25 +150,39 @@ load_cfg(){
   for i in "${!KEY[@]}"; do
     k=${KEY[i]}; v=$(cfg_get "$k" "${VAL[i]}")
     case ${TYPE[i]} in
-      bool|num) [[ $v =~ ^[0-9]+$ ]] || v=${VAL[i]};;
+      bool|num)
+      if [[ $v =~ ^[0-9]+$ ]]; then
+        while [ ${#v} -gt 1 ] && [ "${v#0}" != "$v" ]; do v=${v#0}; done   # canonicalize: 08 -> 8, 00 -> 0
+        [ ${#v} -le 9 ] || v=${VAL[i]}                                    # absurd digit counts fall back to default
+      else v=${VAL[i]}; fi
+      ;;
     esac
     printf -v "$k" '%s' "$v"
   done
   [[ $OC_EGRESS_DEFAULT =~ ^(ASK|WARP|TOR|PROXY|NONE)$ ]] || OC_EGRESS_DEFAULT=ASK
   [[ $OC_TARGET =~ ^(CLI|DESKTOP)$ ]] || OC_TARGET=CLI
   [[ $ON_CLOSE =~ ^(ask|quit|resume)$ ]] || ON_CLOSE=ask
+  [ -n "$RESUME_MSG" ] || RESUME_MSG=continue
   if [ -n "${OCI_MAX_ROTATIONS:-}" ] && [[ $OCI_MAX_ROTATIONS =~ ^[0-9]+$ ]] && [ "$OCI_MAX_ROTATIONS" -le 100 ]; then
-    MAX_ROTATIONS=$OCI_MAX_ROTATIONS   # per-run override (GUI launch field / env), not saved
+    MAX_ROTATIONS=$((10#$OCI_MAX_ROTATIONS))   # per-run override (GUI launch field / env), not saved
   fi
+}
+
+redact_creds(){ # strip userinfo before a proxy URL touches any log
+  local u=$1
+  case $u in *://*@*) printf '%s://###@%s' "${u%%://*}" "${u##*@}" ;; *) printf '%s' "$u" ;; esac
 }
 
 log(){
   [ "${LOG_ENABLED:-1}" = 1 ] || return 0
   printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG" 2>/dev/null
   if [ -n "${LOG_MAX_KB:-0}" ] && [ "$LOG_MAX_KB" != 0 ]; then
-    local sz; sz=$(stat -c%s "$LOG" 2>/dev/null || echo 0)
-    if [ "$sz" -gt $(( LOG_MAX_KB * 1024 )) ]; then
-      tail -n 1000 "$LOG" > "$LOG.trim.$$" 2>/dev/null && mv "$LOG.trim.$$" "$LOG"
+    local sz tmp
+    sz=$(stat -c%s "$LOG" 2>/dev/null || echo 0)
+    case $sz in ''|*[!0-9]*) sz=0 ;; esac
+    if [ "$sz" -gt $(( 10#${LOG_MAX_KB:-0} * 1024 )) ]; then
+      tmp=$(mktemp "$STATE_DIR/.launcher-log-trim.XXXXXX" 2>/dev/null) || return 0
+      if tail -n 1000 "$LOG" > "$tmp" 2>/dev/null; then mv "$tmp" "$LOG"; else rm -f "$tmp"; fi
     fi
   fi
 }
@@ -532,7 +550,8 @@ find_opencode(){ # [deep] : deep=1 additionally allows the cache and the whole-P
   fi
   return 1
 }
-oc_standalone_supported(){ "$OC_BIN" run --help 2>&1 | grep -q -- '--standalone'; }
+oc_standalone_supported(){ timeout 5 "$OC_BIN" run --help 2>&1 | grep -Eq '^[[:space:]]+--standalone([[:space:]]|$)'; }
+bin_standalone_flag(){ timeout 5 "$1" run --help 2>&1 | grep -Eq '^[[:space:]]+--standalone([[:space:]]|$)' && printf '%s' --standalone; }
 
 # ---------------------------------------------------------------- desktop discovery
 find_desktop(){ # [deep]
@@ -850,7 +869,7 @@ proxy_refresh(){ # fetch list, probe in parallel, write warm cache
 proxy_pick(){
   # Fixed / rotating gateway: every request already comes from a new IP, no re-dial.
   if [ -n "$STATIC_PROXY" ]; then
-    ROUTE_URL="$STATIC_PROXY"; log "proxy static $STATIC_PROXY"; return 0
+    ROUTE_URL="$STATIC_PROXY"; log "proxy static $(redact_creds "$STATIC_PROXY")"; return 0
   fi
   # Warm cache: pop a different one each rotation, O(1), no probe on the hot path.
   if [ -s "$PROXY_CACHE" ] && proxy_cache_fresh; then
@@ -954,104 +973,343 @@ START_ISO=""
 notify_limit(){
   [ "${NOTIFY_ON_LIMIT:-0}" = 1 ] || return 0
   command -v notify-send >/dev/null 2>&1 || return 0
-  local nid
-  nid=$(notify-send -p -a "OpenCode Infinite" "OpenCode Infinite" "Limit hit — rotating the exit..." 2>/dev/null) || true
-  [ -n "$nid" ] && printf '%s' "$nid" > "$NOTIFY_ID_FILE" 2>/dev/null
+  local nid tmp="$NOTIFY_ID_FILE.tmp.$$"
+  nid=$(notify-send -p -t 30000 -a "OpenCode Infinite" "OpenCode Infinite" "Limit hit — rotating the exit..." 2>/dev/null) || true
+  if [ -n "$nid" ] && printf '%s' "$nid" > "$tmp" 2>/dev/null; then mv "$tmp" "$NOTIFY_ID_FILE" 2>/dev/null || rm -f "$tmp"; fi
   return 0
 }
 clear_notification(){ # dismiss the limit notification (GUI Stop button calls --clear-notify)
-  local id=""
-  [ -f "$NOTIFY_ID_FILE" ] && id=$(cat "$NOTIFY_ID_FILE" 2>/dev/null)
-  rm -f "$NOTIFY_ID_FILE" 2>/dev/null
-  [ -n "$id" ] || return 0
-  case $id in ''|*[!0-9]*) return 0 ;; esac
+  # Atomically take the id file (mv) so a notification fired during the close
+  # window writes a fresh file we don't delete; on failure restore the taken
+  # id only if no newer id file appeared meanwhile.
+  local taken="$NOTIFY_ID_FILE.closing.$$" id=""
+  mv "$NOTIFY_ID_FILE" "$taken" 2>/dev/null || return 0
+  id=$(cat "$taken" 2>/dev/null)
+  case $id in ''|*[!0-9]*) rm -f "$taken"; return 0 ;; esac
+  if [ ${#id} -gt 10 ] || [ "$id" -gt 4294967295 ]; then rm -f "$taken"; return 0; fi
+  local closed=1
   if command -v gdbus >/dev/null 2>&1; then
-    gdbus call --session --dest org.freedesktop.Notifications \
+    gdbus call --timeout 3 --session --dest org.freedesktop.Notifications \
       --object-path /org/freedesktop/Notifications \
-      --method org.freedesktop.Notifications.CloseNotification "$id" >/dev/null 2>&1 || true
+      --method org.freedesktop.Notifications.CloseNotification "uint32 $id" >/dev/null 2>&1 && closed=0
+  elif command -v busctl >/dev/null 2>&1; then
+    busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications \
+      org.freedesktop.Notifications CloseNotification u "$id" >/dev/null 2>&1 && closed=0
   fi
+  if [ $closed = 0 ]; then rm -f "$taken"
+  elif [ ! -e "$NOTIFY_ID_FILE" ]; then mv "$taken" "$NOTIFY_ID_FILE" 2>/dev/null || rm -f "$taken"
+  else rm -f "$taken"; fi
 }
-watch_log(){
-  local pos=$1
-  while sleep "${WATCH_INTERVAL:-2}"; do
-    [ -s "$OC_PID_FILE" ] || continue
-    [ -f "$OC_LOG" ] || continue
-    local size; size=$(stat -c%s "$OC_LOG" 2>/dev/null || echo 0)
-    [ "$size" -lt "$pos" ] && pos=0
-    if [ "$size" -gt "$pos" ]; then
-      local chunk
-      chunk=$(tail -c +$((pos + 1)) "$OC_LOG")
-      pos=$size
-      if printf '%s\n' "$chunk" \
-          | awk -v s="$START_ISO" '/level=ERROR/ { if (match($0, /timestamp=[^ ]+/)) { ts=substr($0, RSTART+10, RLENGTH-10); sub(/\..*/, "", ts); if (ts < s) next } print }' \
-          | grep -Eiv "$PAT_NOOP" | grep -Eiq "$PAT_LIMIT|$PAT_TLS"; then
-        : > "$LIMIT_FLAG"
-        local pid; pid=$(cat "$OC_PID_FILE" 2>/dev/null || true)
-        if [ -n "$pid" ]; then kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; fi
-        log "watcher: limit line found, stopped opencode pid=${pid:-none}"
-        exit 0
-      fi
+rotation_cap_hit(){ # $1 = rotations so far; 0 = cap exceeded (MAX_ROTATIONS=0 means unlimited)
+  local maxrot=0 count=${1:-0}
+  case ${MAX_ROTATIONS:-0} in ''|*[!0-9]*) maxrot=0 ;; *) maxrot=$((10#${MAX_ROTATIONS:-0})) ;; esac
+  case $count in ''|*[!0-9]*) count=0 ;; esac
+  if [ "$maxrot" != 0 ] && [ "$count" -gt "$maxrot" ]; then
+    warn "rotation limit reached (MAX_ROTATIONS=$maxrot) — stopping."
+    log "max rotations reached limit=$maxrot"
+    return 0
+  fi
+  return 1
+}
+
+RESUME_BIN=""; RESUME_STANDALONE=""
+find_resume_bin(){ # locate a CLI that can send the continue message; sets RESUME_BIN/RESUME_STANDALONE, never OC_BIN
+  RESUME_BIN=""; RESUME_STANDALONE=""
+  # 1) the desktop app's own bundled CLI: it created the session and owns the
+  #    same session store (a PATH binary may be a different build with a different DB).
+  local cand best="" cands=()
+  for cand in "$HOME"/.config/ai.opencode.desktop/cli/*/opencode-cli; do
+    [ -e "$cand" ] || continue
+    valid_candidate cli "$cand" || continue
+    timeout 5 "$cand" --version >/dev/null 2>&1 || continue
+    cands+=("$cand")
+  done
+  if [ ${#cands[@]} -gt 0 ]; then
+    best=$(printf '%s\n' "${cands[@]}" | sort -V | tail -n 1)
+    RESUME_BIN=$(resolved "$best")
+    RESUME_STANDALONE=$(bin_standalone_flag "$RESUME_BIN")
+    return 0
+  fi
+  # 2) any regular CLI (fast tiers + cache; no whole-PC scan on the limit path)
+  if find_opencode; then
+    RESUME_BIN=$OC_BIN
+    RESUME_STANDALONE=$(bin_standalone_flag "$RESUME_BIN")
+    log "desktop resume using regular CLI $RESUME_BIN (no bundled desktop CLI found)"
+    return 0
+  fi
+  return 1
+}
+
+session_id_for_folder(){ # bin folder -> most recently active top-level session id for that folder, or empty
+  local bin=$1 folder db
+  folder=$(resolved "$2")
+  command -v python3 >/dev/null 2>&1 || { log "session lookup skipped: python3 missing"; return 0; }
+  db=$(timeout 5 "$bin" debug paths db 2>/dev/null | grep -oE '/[^[:space:]]+\.db' | tail -n 1)
+  [ -n "$db" ] && [ -f "$db" ] || { log "session lookup: db not found for bin=$bin"; return 0; }
+  local sid
+  sid=$(timeout 10 python3 - "$db" "$folder" 2>/dev/null <<'PYEOF'
+import sqlite3, sys, urllib.parse
+db, folder = sys.argv[1], sys.argv[2]
+try:
+    con = sqlite3.connect(f"file:{urllib.parse.quote(db)}?mode=ro", uri=True)
+    con.execute("PRAGMA busy_timeout=2000")
+    row = con.execute(
+        "SELECT id FROM session_v2 WHERE directory=? AND parent_id IS NULL AND time_archived IS NULL"
+        " ORDER BY time_updated DESC, time_created DESC LIMIT 1",
+        (folder,)).fetchone()
+    if row:
+        print(row[0])
+except Exception:
+    pass
+PYEOF
+)
+  [ -n "$sid" ] || log "session lookup: no active top-level session for $folder in $db"
+  printf '%s' "$sid"
+}
+
+SCAN_NEWPOS=0
+scan_log_for_limit(){ # $1=pos : 0 if a fresh (post-START_ISO) limit/TLS line exists in $OC_LOG after pos.
+                       # Sets SCAN_NEWPOS either way. Uses globals OC_LOG/START_ISO.
+  local pos=$1 size chunk
+  SCAN_NEWPOS=$pos
+  [ -f "$OC_LOG" ] || return 1
+  size=$(stat -c%s "$OC_LOG" 2>/dev/null || echo 0)
+  case $size in ''|*[!0-9]*) return 1 ;; esac
+  [ "$size" -lt "$pos" ] && pos=0
+  [ "$size" -gt "$pos" ] || return 1
+  chunk=$(tail -c +$((pos + 1)) "$OC_LOG" 2>/dev/null)
+  SCAN_NEWPOS=$size
+  printf '%s\n' "$chunk" \
+    | awk -v s="$START_ISO" '/level=ERROR/ { if (!match($0, /timestamp=[^ ]+/)) next; ts=substr($0, RSTART+10, RLENGTH-10); sub(/\..*/, "", ts); if (ts < s) next; print }' \
+    | grep -Eiv "$PAT_NOOP" | grep -Eiq "$PAT_LIMIT|$PAT_TLS"
+}
+
+descendants_of(){ # root pid -> descendant pids, one per line. Single /proc snapshot, in-memory BFS.
+  local root=$1 d line rest state ppid pid
+  local -A ppid_of=()
+  for d in /proc/[0-9]*; do
+    [ -r "$d/stat" ] || continue
+    read -r line < "$d/stat" 2>/dev/null || continue
+    pid=${line%% *}; rest=${line##*) }; read -r state ppid _ <<< "$rest"
+    case $pid in ''|*[!0-9]*) continue ;; esac
+    ppid_of[$pid]=$ppid
+  done
+  local -A seen=()
+  local -a frontier=("$root")
+  seen[$root]=1
+  while [ ${#frontier[@]} -gt 0 ]; do
+    local -a next=()
+    for pid in "${!ppid_of[@]}"; do
+      [ -n "${seen[$pid]:-}" ] && continue
+      local parent=${ppid_of[$pid]}
+      for f in "${frontier[@]}"; do
+        if [ "$parent" = "$f" ]; then seen[$pid]=1; next+=("$pid"); printf '%s\n' "$pid"; break; fi
+      done
+    done
+    frontier=("${next[@]}")
+  done
+}
+pid_state(){ # pid -> single-letter state from /proc, empty if gone (zombies report Z)
+  local line rest state ppid
+  read -r line < "/proc/$1/stat" 2>/dev/null || return 0
+  rest=${line##*) }; read -r state ppid _ <<< "$rest"
+  printf '%s' "$state"
+}
+kill_app_pid(){ # pid : TERM the whole descendant tree (root first), grace, then KILL survivors
+  local pid=$1 tree="" p
+  case $pid in ''|*[!0-9]*) return 0 ;; esac
+  [ "$pid" -gt 1 ] || return 0
+  [ "$pid" != "$$" ] || return 0
+  kill -0 "$pid" 2>/dev/null || return 0
+  tree=$(descendants_of "$pid")
+  kill -TERM "$pid" $tree 2>/dev/null
+  sleep 1
+  # rescan while root lives (catches forks during grace); snapshot list covers orphans already reparented
+  kill -0 "$pid" 2>/dev/null && tree="$tree $(descendants_of "$pid")"
+  for p in $pid $tree; do kill -KILL "$p" 2>/dev/null; done
+}
+wait_tree_gone(){ # pid : poll the snapshot tree (up to ~5s) until all gone (zombies count as gone)
+  local pid=$1 n=0 snapshot="" p st
+  case $pid in ''|*[!0-9]*) return 0 ;; esac
+  [ "$pid" -gt 1 ] || return 0
+  snapshot="$pid $(descendants_of "$pid")"
+  while [ "$n" -lt 25 ]; do
+    local alive=0
+    for p in $snapshot; do
+      st=$(pid_state "$p")
+      [ -n "$st" ] && [ "$st" != Z ] && [ "$st" != X ] && alive=1
+    done
+    [ $alive = 0 ] && return 0
+    if kill -0 "$pid" 2>/dev/null; then
+      local fresh; fresh=$(descendants_of "$pid")
+      for p in $fresh; do case " $snapshot " in *" $p "*) ;; *) snapshot="$snapshot $p" ;; esac; done
     fi
+    sleep 0.2; n=$((n+1))
+  done
+  kill_app_pid "$pid"
+  sleep 0.5
+  local alive=0
+  for p in $snapshot; do st=$(pid_state "$p"); [ -n "$st" ] && [ "$st" != Z ] && [ "$st" != X ] && alive=1; done
+  [ $alive = 1 ] && log "wait_tree_gone: pid $pid tree still alive after KILL"
+  return 0
+}
+
+watch_log(){
+  local pos=$1 seen_pid=""
+  while sleep "${WATCH_INTERVAL:-2}"; do
+    kill -0 "$$" 2>/dev/null || exit 0          # launcher (parent) is gone: don't linger
+    if [ -s "$OC_PID_FILE" ]; then local _p; _p=$(cat "$OC_PID_FILE" 2>/dev/null || true); [ -n "$_p" ] && seen_pid=$_p
+    elif [ -n "$seen_pid" ]; then exit 0; fi    # app pid was recorded, then cleared: session over
+    [ -f "$OC_LOG" ] || continue
+    if scan_log_for_limit "$pos"; then
+      pos=$SCAN_NEWPOS
+      : > "$LIMIT_FLAG"
+      local pid=$seen_pid
+      [ -n "$pid" ] || pid=$(cat "$OC_PID_FILE" 2>/dev/null || true)
+      kill_app_pid "$pid"
+      log "watcher: limit line found, stopped opencode pid=${pid:-none}"
+      exit 0
+    fi
+    pos=$SCAN_NEWPOS
   done
 }
 
 # ---------------------------------------------------------------- session
-resume_chat(){
-  local folder=$1 out="$STATE_DIR/resume.out" errf="$STATE_DIR/resume.err" rc
-  local extra=() auto=()
-  [ ${#STANDALONE[@]} -gt 0 ] && extra=("${STANDALONE[@]}")
+resume_chat(){ # folder [bin] [session_id] : send RESUME_MSG to that session (or the folder's newest)
+  local folder=$1 bin=${2:-$OC_BIN} sid=${3:-}
+  case $sid in ses_[A-Za-z0-9_-]*) ;; *) sid="" ;; esac
+  local out="$STATE_DIR/resume.out" errf="$STATE_DIR/resume.err" rc
+  local extra=() auto=() cont=(-c)
+  [ -n "${RESUME_STANDALONE:-}" ] && extra=("$RESUME_STANDALONE")
   [ "$RESUME_AUTO" = 1 ] && auto=(--auto)
+  [ -n "$sid" ] && cont=(-s "$sid")
+  local msg=${RESUME_MSG:-continue}
+  local dlog="$DATA_DIR/log/opencode.log" pre=0 saved_oclog=$OC_LOG saved_start=$START_ISO
+  [ -f "$dlog" ] && pre=$(stat -c%s "$dlog" 2>/dev/null || echo 0)
+  case $pre in ''|*[!0-9]*) pre=0 ;; esac
+  START_ISO=$(date -u +%Y-%m-%dT%H:%M:%S)
   apply_proxy_env
-  log "resume: msg=$RESUME_MSG standalone=${extra[*]:-no} auto=${auto[*]:-no}"
-  ( cd "$folder" && timeout -k 5 "$RESUME_TIMEOUT" "$OC_BIN" run "${extra[@]}" "${auto[@]}" -c "$RESUME_MSG" ) >"$out" 2>"$errf"
-  rc=$?
-  if grep -Eiq "$PAT_LIMIT" "$out" "$errf" 2>/dev/null; then return 2; fi
-  [ "$rc" = 124 ] && return 124
+  log "resume: bin=$bin session=${sid:-last-of-folder} msg=$msg standalone=${RESUME_STANDALONE:-no} auto=${auto[*]:-no}"
+  # Backgrounded under its own session + `wait` (interruptible by traps, unlike a
+  # foreground external): Stop/Ctrl-C during a resume kills the whole group via
+  # _close_cleanup instead of orphaning `timeout` for up to RESUME_TIMEOUT.
+  local fg_flag=()
+  timeout 5 timeout --foreground 0 true 2>/dev/null && fg_flag=(--foreground)
+  if command -v setsid >/dev/null 2>&1; then
+    ( cd "$folder" && exec setsid timeout -k 5 "${fg_flag[@]}" "$RESUME_TIMEOUT" "$bin" run "${extra[@]}" "${auto[@]}" "${cont[@]}" "$msg" ) >"$out" 2>"$errf" </dev/null &
+  else
+    ( cd "$folder" && exec timeout -k 5 "$RESUME_TIMEOUT" "$bin" run "${extra[@]}" "${auto[@]}" "${cont[@]}" "$msg" ) >"$out" 2>"$errf" </dev/null &
+  fi
+  RESUME_PID=$!
+  wait "$RESUME_PID"; rc=$?
+  RESUME_PID=""
+  log "resume exit rc=$rc bin=$bin"
+  OC_LOG=$dlog
+  local limited=1
+  grep -Eiv "$PAT_NOOP" "$out" "$errf" 2>/dev/null | grep -Eiq "$PAT_LIMIT|$PAT_TLS" && limited=0
+  [ $limited = 1 ] && scan_log_for_limit "$pre" && limited=0
+  OC_LOG=$saved_oclog; START_ISO=$saved_start
+  [ $limited = 0 ] && return 2
+  [ "$rc" = 124 ] || [ "$rc" = 137 ] && return 124   # 137 = timeout -k SIGKILLed a stuck resume
   return "$rc"
 }
 
+WATCHER_PID=""
+SESSION_RAN=0
+_SUPPRESS_CLOSE_CLEANUP=0
+declare -a _TERM_TRAPS=() _INT_TRAPS=() _HUP_TRAPS=()
+_install_close_traps(){
+  _TERM_TRAPS+=("$(trap -p TERM)"); _INT_TRAPS+=("$(trap -p INT)"); _HUP_TRAPS+=("$(trap -p HUP)")
+  trap '_close_cleanup; exit 143' TERM
+  trap '_close_cleanup; exit 130' INT
+  trap '_close_cleanup; exit 129' HUP
+}
+_restore_close_traps(){
+  local n=${#_TERM_TRAPS[@]} t i h
+  [ "$n" -gt 0 ] || return 0
+  t=${_TERM_TRAPS[n-1]:-}; i=${_INT_TRAPS[n-1]:-}; h=${_HUP_TRAPS[n-1]:-}
+  unset '_TERM_TRAPS[n-1]' '_INT_TRAPS[n-1]' '_HUP_TRAPS[n-1]'
+  trap - TERM INT HUP
+  [ -n "$t" ] && eval "$t"
+  [ -n "$i" ] && eval "$i"
+  [ -n "$h" ] && eval "$h"
+  return 0
+}
+RESUME_PID=""
+_close_cleanup(){ # a closed session starts the next launch with a fresh launcher.log
+  if [ -n "${WATCHER_PID:-}" ]; then kill "$WATCHER_PID" 2>/dev/null; wait "$WATCHER_PID" 2>/dev/null; WATCHER_PID=""; fi
+  if [ -n "${RESUME_PID:-}" ]; then kill -TERM -- "-$RESUME_PID" 2>/dev/null || kill "$RESUME_PID" 2>/dev/null; RESUME_PID=""; fi
+  clear_notification
+  rm -f "$STATE_DIR"/.launcher-log-trim.* "$LOG".trim.* 2>/dev/null
+  [ "${CLEAR_LOG_ON_CLOSE:-1}" = 1 ] && rm -f "$LOG" 2>/dev/null
+  return 0
+}
 session(){
+  SESSION_RAN=1
+  _install_close_traps
+  session_impl "$@"; local rc=$?
+  [ "$_SUPPRESS_CLOSE_CLEANUP" = 1 ] || _close_cleanup
+  _restore_close_traps
+  return $rc
+}
+session_desktop(){
+  SESSION_RAN=1
+  _install_close_traps
+  session_desktop_impl "$@"; local rc=$?
+  [ "$_SUPPRESS_CLOSE_CLEANUP" = 1 ] || _close_cleanup
+  _restore_close_traps
+  return $rc
+}
+
+session_impl(){
   local folder=$1; shift
   [ -d "$folder" ] || { err "folder not found: $folder"; return 1; }
   if [ "$OC_TARGET" = DESKTOP ]; then session_desktop "$folder" "$@"; return $?; fi
   find_opencode 1 || { err "opencode was not found, even after a whole-PC scan. Install it, set CLI_BIN in Settings (App), or run --rescan."; return 1; }
   oc_standalone_supported && STANDALONE=(--standalone) || STANDALONE=()
+  [ "$WATCH" = 1 ] || { [ -n "${MAX_ROTATIONS:-0}" ] && [ "${MAX_ROTATIONS:-0}" != 0 ] && warn "MAX_ROTATIONS has no effect while WATCH is off (no limit watcher)."; }
   printf '%s' "$folder" > "$LAST_FOLDER" 2>/dev/null || true
-  local rc r wpid cont="" rotations=0
+  local rc r wpid cont="" rotations=0 pos=0 exited_pid="" prepaid=0
   local -a cli_extra=()
   [ -n "${CLI_FLAGS:-}" ] && read -r -a cli_extra <<< "$CLI_FLAGS"
   while :; do
     rm -f "$LIMIT_FLAG"
+    : > "$OC_PID_FILE"
     START_ISO=$(date -u +%Y-%m-%dT%H:%M:%S)
     if [ "$WATCH" = 1 ]; then
-      local pos=0; [ -f "$OC_LOG" ] && pos=$(stat -c%s "$OC_LOG")
-      watch_log "$pos" & wpid=$!
+      pos=0; [ -f "$OC_LOG" ] && pos=$(stat -c%s "$OC_LOG")
+      watch_log "$pos" & wpid=$!; WATCHER_PID=$wpid
     else
       wpid=""
     fi
     apply_proxy_env
-    log "opencode start folder=$folder egress=$EGRESS route=${ROUTE_URL:-direct}"
+    log "opencode start folder=$folder egress=$EGRESS route=$(redact_creds "${ROUTE_URL:-direct}")"
     ( cd "$folder" && printf '%s' "$BASHPID" > "$OC_PID_FILE" && exec "$OC_BIN" "${STANDALONE[@]}" "${cli_extra[@]}" ${cont:+--continue} "$@" )
     rc=$?
-    [ -n "$wpid" ] && kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null; wpid=""
+    [ -n "$wpid" ] && kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null; wpid=""; WATCHER_PID=""
+    [ "$WATCH" = 1 ] && [ ! -f "$LIMIT_FLAG" ] && scan_log_for_limit "$pos" && : > "$LIMIT_FLAG"
+    exited_pid=$(cat "$OC_PID_FILE" 2>/dev/null || true)
     : > "$OC_PID_FILE"
     log "opencode exit rc=$rc"
 
     if [ -f "$LIMIT_FLAG" ]; then
       rm -f "$LIMIT_FLAG"
-      [ "$EGRESS" = NONE ] && { warn "limit hit on a direct connection. Pick an egress to rotate."; return 1; }
-      rotations=$((rotations+1))
-      if [ -n "${MAX_ROTATIONS:-0}" ] && [ "$MAX_ROTATIONS" != 0 ] && [ "$rotations" -gt "$MAX_ROTATIONS" ]; then
-        warn "rotation limit reached (MAX_ROTATIONS=$MAX_ROTATIONS) — stopping."
-        log "max rotations reached limit=$MAX_ROTATIONS"
-        return 1
-      fi
+      [ "$EGRESS" = NONE ] && { notify_limit; warn "limit hit on a direct connection. Pick an egress to rotate."; return 1; }
+      if [ "$prepaid" = 1 ]; then prepaid=0; else rotations=$((rotations+1)); fi
+      if rotation_cap_hit "$rotations"; then return 1; fi
       notify_limit
       warn "limit hit — rotating the exit and resuming the chat..."
+      wait_tree_gone "$exited_pid"
       egress_new || return 1
       [ -n "${RESUME_DELAY:-0}" ] && [ "$RESUME_DELAY" != 0 ] && sleep "$RESUME_DELAY"
-      resume_chat "$folder"; r=$?
-      if [ "$r" = 2 ] || [ "$r" = 124 ]; then warn "the new route is limited or silent too; rotating again."; cont=1; continue; fi
+      RESUME_STANDALONE=""; [ ${#STANDALONE[@]} -gt 0 ] && RESUME_STANDALONE=--standalone
+      resume_chat "$folder" "$OC_BIN" "$(session_id_for_folder "$OC_BIN" "$folder")"; r=$?
+      clear_notification
+      if [ "$r" = 2 ] || [ "$r" = 124 ]; then
+        rotations=$((rotations+1)); prepaid=1   # next rotation is already counted; don't recount at its limit hit
+        if rotation_cap_hit "$rotations"; then return 1; fi
+        warn "the new route is limited or silent too; rotating again."; cont=1; continue
+      fi
       [ "$r" = 0 ] || warn "resume exited $r; opening the chat anyway."
       cont=1
       continue
@@ -1062,45 +1320,79 @@ session(){
   done
 }
 
-session_desktop(){
+session_desktop_impl(){
   local folder=$1; shift
   resolve_target || { err "opencode-desktop was not found, even after a whole-PC scan. Set DESKTOP_BIN in Settings (App) or run --rescan."; return 1; }
+  [ "$WATCH" = 1 ] || { [ -n "${MAX_ROTATIONS:-0}" ] && [ "${MAX_ROTATIONS:-0}" != 0 ] && warn "MAX_ROTATIONS has no effect while WATCH is off (no limit watcher)."; }
   printf '%s' "$folder" > "$LAST_FOLDER" 2>/dev/null || true
-  local rc wpid saved_log=$OC_LOG rotations=0
+  local rc wpid saved_log=$OC_LOG rotations=0 pos=0 exited_pid=""
   local -a desktop_extra=()
   [ -n "${DESKTOP_FLAGS:-}" ] && read -r -a desktop_extra <<< "$DESKTOP_FLAGS"
   [ -n "$DESKTOP_LOG" ] && OC_LOG=$DESKTOP_LOG
   while :; do
     rm -f "$LIMIT_FLAG"
+    : > "$OC_PID_FILE"
     START_ISO=$(date -u +%Y-%m-%dT%H:%M:%S)
     if [ "$WATCH" = 1 ]; then
-      local pos=0; [ -f "$OC_LOG" ] && pos=$(stat -c%s "$OC_LOG")
-      watch_log "$pos" & wpid=$!
+      pos=0; [ -f "$OC_LOG" ] && pos=$(stat -c%s "$OC_LOG")
+      watch_log "$pos" & wpid=$!; WATCHER_PID=$wpid
     else
       wpid=""
     fi
     apply_proxy_env
-    log "desktop start folder=$folder egress=$EGRESS route=${ROUTE_URL:-direct}"
+    log "desktop start folder=$folder egress=$EGRESS route=$(redact_creds "${ROUTE_URL:-direct}")"
     ( cd "$folder" && printf '%s' "$BASHPID" > "$OC_PID_FILE" && exec "${TARGET_CMD[@]}" "${desktop_extra[@]}" "$@" )
     rc=$?
-    [ -n "$wpid" ] && kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null; wpid=""
+    [ -n "$wpid" ] && kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null; wpid=""; WATCHER_PID=""
+    [ "$WATCH" = 1 ] && [ ! -f "$LIMIT_FLAG" ] && scan_log_for_limit "$pos" && : > "$LIMIT_FLAG"
+    exited_pid=$(cat "$OC_PID_FILE" 2>/dev/null || true)
     : > "$OC_PID_FILE"
     log "desktop exit rc=$rc"
 
     if [ -f "$LIMIT_FLAG" ]; then
       rm -f "$LIMIT_FLAG"
       OC_LOG=$saved_log
-      [ "$EGRESS" = NONE ] && { warn "limit hit on a direct connection. Pick an egress to rotate."; return 1; }
+      [ "$EGRESS" = NONE ] && { notify_limit; warn "limit hit on a direct connection. Pick an egress to rotate."; return 1; }
       rotations=$((rotations+1))
-      if [ -n "${MAX_ROTATIONS:-0}" ] && [ "$MAX_ROTATIONS" != 0 ] && [ "$rotations" -gt "$MAX_ROTATIONS" ]; then
-        warn "rotation limit reached (MAX_ROTATIONS=$MAX_ROTATIONS) — stopping."
-        log "max rotations reached limit=$MAX_ROTATIONS"
-        return 1
-      fi
+      if rotation_cap_hit "$rotations"; then clear_notification; return 1; fi
       notify_limit
-      warn "limit hit — rotating the exit and reopening the desktop app..."
-      egress_new || return 1
-      [ -n "${RESUME_DELAY:-0}" ] && [ "$RESUME_DELAY" != 0 ] && sleep "$RESUME_DELAY"
+      # Rotate, send "continue" through a CLI (same shared session store the
+      # desktop app uses), and only then reopen — so nobody has to be there
+      # to type it. A still-limited/silent resume rotates again instead of
+      # reopening an idle app.
+      local r=0 have_resume=0 resume_tries=0 sid="" tries_cap=3
+      case ${RESUME_MAX_TRIES:-3} in ''|*[!0-9]*) tries_cap=3 ;; *) tries_cap=$((10#${RESUME_MAX_TRIES:-3})) ;; esac
+      find_resume_bin && have_resume=1
+      wait_tree_gone "$exited_pid"
+      while :; do
+        warn "limit hit — rotating the exit and resuming the chat..."
+        if ! egress_new; then
+          [ "$have_resume" = 1 ] && return 1
+          warn "rotation failed and no CLI to resume with — reopening the desktop app anyway."
+          break
+        fi
+        if [ "$have_resume" != 1 ]; then
+          warn "no CLI found to send the continue message — reopening the desktop app anyway."
+          log "desktop resume skipped: no cli found"
+          break
+        fi
+        [ -n "${RESUME_DELAY:-0}" ] && [ "$RESUME_DELAY" != 0 ] && sleep "$RESUME_DELAY"
+        sid=$(session_id_for_folder "$RESUME_BIN" "$folder")
+        resume_chat "$folder" "$RESUME_BIN" "$sid"; r=$?
+        if [ "$r" = 2 ] || [ "$r" = 124 ]; then
+          rotations=$((rotations+1)); resume_tries=$((resume_tries+1))
+          if rotation_cap_hit "$rotations"; then clear_notification; return 1; fi
+          if [ "$tries_cap" != 0 ] && [ "$resume_tries" -ge "$tries_cap" ]; then
+            warn "still limited after $resume_tries resumes — reopening the desktop app anyway."
+            break
+          fi
+          warn "the new route is limited or silent too; rotating again."
+          continue
+        fi
+        [ "$r" = 0 ] || warn "resume exited $r; opening the desktop app anyway."
+        break
+      done
+      clear_notification
       [ -n "$DESKTOP_LOG" ] && OC_LOG=$DESKTOP_LOG
       continue
     fi
@@ -1112,6 +1404,12 @@ session_desktop(){
 }
 
 after_close(){
+  _install_close_traps
+  after_close_impl "$@"; local rc=$?
+  _restore_close_traps
+  return $rc
+}
+after_close_impl(){
   local folder=$1 k
   [ "$ON_CLOSE" = quit ] && return 1
   if [ "$ON_CLOSE" = resume ]; then
@@ -1225,7 +1523,12 @@ launch_flow(){
   if [ "$EGRESS" != NONE ]; then
     egress_new || { err "no route came up."; pause; return 0; }
   fi
-  session "$folder" && after_close "$folder"
+  _SUPPRESS_CLOSE_CLEANUP=1
+  session "$folder"; local rc=$?
+  if [ $rc = 0 ]; then after_close "$folder"; rc=$?; fi
+  _SUPPRESS_CLOSE_CLEANUP=0
+  _close_cleanup
+  return $rc
 }
 
 auto_run(){
@@ -1308,9 +1611,16 @@ home(){
 cleanup(){
   restore_tty
   [ -t 1 ] && printf '\033[?25h'
-  [ -s "$OC_PID_FILE" ] && { local p; p=$(cat "$OC_PID_FILE" 2>/dev/null || true); [ -n "$p" ] && kill "$p" 2>/dev/null; }
-  tor_stop 2>/dev/null || true
-  rm -f "$PID_DIR/privoxy.pid"
+  # Only a process that actually ran a session may tear down session children:
+  # short-lived invocations (--status, --settings-json, --clear-notify) share
+  # the pidfiles and must never kill a live session's app or Tor.
+  if [ "${SESSION_RAN:-0}" = 1 ]; then
+    [ -n "${WATCHER_PID:-}" ] && kill "$WATCHER_PID" 2>/dev/null
+    [ -n "${RESUME_PID:-}" ] && { kill -TERM -- "-$RESUME_PID" 2>/dev/null || kill "$RESUME_PID" 2>/dev/null; }
+    [ -s "$OC_PID_FILE" ] && { local p; p=$(cat "$OC_PID_FILE" 2>/dev/null || true); case $p in ''|*[!0-9]*) ;; *) kill_app_pid "$p" ;; esac; }
+    tor_stop 2>/dev/null || true
+    rm -f "$PID_DIR/privoxy.pid"
+  fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -1412,7 +1722,7 @@ main(){
   done
 
   load_cfg
-  [ "$opt_clear_notify" = 1 ] && { clear_notification; exit 0; }
+  [ "$opt_clear_notify" = 1 ] && { trap - EXIT; clear_notification; exit 0; }
   [ -n "$opt_target" ] && OC_TARGET=$opt_target
   EGRESS=$OC_EGRESS_DEFAULT; [ "$EGRESS" = ASK ] && EGRESS=NONE
   find_opencode || true

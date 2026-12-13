@@ -54,7 +54,8 @@ What the GUI does:
   console; starts the CLI in a terminal window (the TUI needs a real TTY).
 - Live session state, stop button, status page (resolved binary, installed
   routes, current exit), settings editor backed by the same `config.env`, and a
-  launcher-log viewer.
+  launcher-log viewer. By default `CLEAR_LOG_ON_CLOSE=1` deletes `launcher.log`
+  when a session closes (the Logs tab empties); set it to `0` to keep the log.
 - A `Desktop flags` field for flags passed through to `opencode-desktop` — e.g.
   `--ozone-platform=x11 --disable-gpu` to silence the Wayland/Vulkan warning.
   On a Wayland session this is prefilled for you; clear the field to opt out.
@@ -119,6 +120,8 @@ and `Terminal=true` (the auto-installed entry above covers the GUI).
 | `opencode-gui.py` | GTK/WebKit GUI backend — local JSON API around the launcher |
 | `opencode-gui.sh` | GUI wrapper; self-installs to `~/.opencode-inf/` + menu entry on first run |
 | `image.png` / `gui/image.png` | app icon (menu entry + window) |
+| `gui/icon.svg` | GUI window icon (also the source the PNG icon is rendered from) |
+| `gui/screenshot.png` | GUI screenshot shown above |
 | `gui/web/` | the black-and-white UI (`index.html`, `app.css`, `app.js`) |
 | `test.sh` | functional test harness — fakes opencode, no network needed |
 | `VERSION` | release version the updater compares against GitHub each launch |
@@ -182,16 +185,21 @@ or a command name both work). `DESKTOP_LOG` overrides the log the watcher tails 
 the desktop build logs to a different file; empty keeps the normal
 `opencode.log`.
 
-The desktop path is flag-agnostic — the launcher only ever passes it the folder
-as the working directory and any `--run` args you give it. On a limit it stops the
-app, rotates the exit, and relaunches it; the desktop app restores its own last
-session, so there is no `run -c` resume on that path. `--status` prints which
-front-end is selected and whether it resolved.
+The desktop binary itself is still only passed the folder as its working
+directory and any `--run` args. On a limit it stops the app, rotates the exit,
+and resumes through the desktop app's bundled CLI first (else a regular CLI),
+sending `continue` to the pinned session with `-s <id>` when identifiable,
+else `-c`. If the new route is still limited it rotates and retries up to
+`RESUME_MAX_TRIES` consecutive resumes (`0` = unlimited) before reopening
+anyway — as it does when no CLI is found. `--status` prints which front-end
+is selected and whether it resolved.
 
 ## Limit detection
 
 The watcher tails `$XDG_DATA_HOME/opencode/log/opencode.log`
-(`~/.local/share/opencode/log/opencode.log` by default). It only reads
+(`~/.local/share/opencode/log/opencode.log` by default) — OpenCode's own log
+(or `$DESKTOP_LOG` on the desktop target), not the launcher's `launcher.log`.
+It only reads
 `level=ERROR` lines newer than the current session start, filters out
 compaction/context-length noise, and matches real limit signals (`429`,
 `usage limit`, `quota exceeded`, `insufficient credits`, TLS handshake failures,
@@ -208,6 +216,15 @@ ${XDG_CONFIG_HOME:-~/.config}/opencode-infinite/config.env
 Every option is editable from the in-app **Settings** menu (App, Connection, Tor,
 Proxies, Rotation, Watcher, Logs) or by hand. Override the whole state directory
 with `OCI_STATE=/path/to/dir`.
+
+`CLEAR_LOG_ON_CLOSE=1` (the default, Settings → Logs) deletes `launcher.log`
+when a session closes; set it to `0` to keep the log across sessions.
+
+## Security notes
+
+- **Unattended `RESUME_AUTO=1` (default):** limit-triggered resumes run `opencode run --auto … continue` without prompting, so prompt injection via the repo, transcript, or tool output can get actions auto-approved while you are away; set `RESUME_AUTO=0` to require approval.
+- **Proxy credentials in the environment:** the route URL is exported as `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (both cases) to OpenCode and its tools, so a credentialed `STATIC_PROXY` is exposed to every child process (and stored plain in `config.env`); it is redacted only in `launcher.log`.
+- **Resume output:** each resume overwrites `${OCI_STATE:-${XDG_CONFIG_HOME:-~/.config}/opencode-infinite}/resume.out` and `resume.err` with that run's stdout/stderr; they persist after close until the next resume, so treat/delete them as sensitive session output.
 
 ## Requirements
 
@@ -281,11 +298,19 @@ proxy pool beats WARP every time.
 bash test.sh
 ```
 
-Runs 23 checks against the real launcher functions with a stubbed `opencode` and
+Runs 73 checks against the real launcher functions with a stubbed `opencode` and
 no network: config round-trip, validation, IP parsing, target matching, the
 rotation retry/give-up loop, fresh-vs-stale limit classification, a full
-session that hits a limit and resumes, desktop target discovery, and the
-machine-readable flags the GUI uses. Expects `total=23 pass=23 fail=0`.
+session that hits a limit and resumes, desktop target discovery, the
+machine-readable flags the GUI uses, whole-PC scan and `.desktop` detection,
+GUI menu-entry/self-install, lone-`.sh` bootstrap and remote-update
+preservation, multi-country targets, log trimming, CLI/desktop flags plumbing,
+rotation caps, on-close resume and notifications, `--clear-notify` dismissal,
+the `OCI_MAX_ROTATIONS` override, launcher-log cleanup on close with
+desktop-limit `continue` via the CLI, and final-drain scan / session-pinning /
+cap-normalization / CLI-log resume-scan unit checks. Expects
+`total=73 pass=73 fail=0` (71 if `python3` is absent — two checks are
+python3-gated).
 
 ## License
 

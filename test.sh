@@ -324,17 +324,117 @@ export GDBUS_OUT="$ROOT/gdbus.out"; : > "$GDBUS_OUT"; : > "$NOTIFY_OUT"
 NOTIFY_ON_LIMIT=1; PATH="$ROOT/fakebin3:$PATH" notify_limit
 check "notify_limit remembers the notification id" '[ "$(cat "$STATE_DIR/limit-notify.id" 2>/dev/null)" = 4242 ]'
 PATH="$ROOT/fakebin3:$PATH" clear_notification
-check "clear_notification closes it by id and forgets it" 'grep -q "CloseNotification 4242" "$GDBUS_OUT" && [ ! -e "$STATE_DIR/limit-notify.id" ]'
+check "clear_notification closes it by id and forgets it" 'grep -qE "CloseNotification uint32 4242" "$GDBUS_OUT" && [ ! -e "$STATE_DIR/limit-notify.id" ]'
 : > "$GDBUS_OUT"; PATH="$ROOT/fakebin3:$PATH" clear_notification
 check "clearing with nothing up is a no-op" '[ ! -s "$GDBUS_OUT" ]'
 printf '777' > "$STATE_DIR/limit-notify.id"
 env -u OCI_NO_MAIN PATH="$ROOT/fakebin3:$PATH" bash "$SCRIPT" --clear-notify >/dev/null 2>&1
-check "--clear-notify (GUI Stop path) dismisses by id" 'grep -q "CloseNotification 777" "$GDBUS_OUT" && [ ! -e "$STATE_DIR/limit-notify.id" ]'
+check "--clear-notify (GUI Stop path) dismisses by id" 'grep -qE "CloseNotification uint32 777" "$GDBUS_OUT" && [ ! -e "$STATE_DIR/limit-notify.id" ]'
 NOTIFY_ON_LIMIT=0
 
 # 18 OCI_MAX_ROTATIONS per-run override (GUI launch field) wins over config, invalid values ignored
 check "OCI_MAX_ROTATIONS overrides the saved setting for this run" 'export OCI_MAX_ROTATIONS=5; load_cfg; [ "$MAX_ROTATIONS" = 5 ]; rc=$?; unset OCI_MAX_ROTATIONS; load_cfg; [ "$MAX_ROTATIONS" = 0 ] && [ $rc = 0 ]'
 check "invalid OCI_MAX_ROTATIONS is ignored" 'export OCI_MAX_ROTATIONS=999; load_cfg; v=$MAX_ROTATIONS; unset OCI_MAX_ROTATIONS; load_cfg; [ "$v" = 0 ] && [ "$MAX_ROTATIONS" = 0 ]'
+
+# 19 session close deletes launcher.log; desktop limit auto-sends continue via a CLI
+# Re-source to undo §16's stub overrides (session/resume_chat/egress_new), then restate only
+# the egress stub. Session calls run in subshells so traps/PATH stay confined.
+source "$SCRIPT" >/dev/null 2>&1
+trap 'cleanup; rm -rf "$ROOT"' EXIT   # sourcing clobbered the harness EXIT trap at line 12; restore it (with launcher cleanup)
+egress_new(){ ok "  exit 10.0.0.$RANDOM"; return 0; }
+OC_TARGET=CLI; DESKTOP_LOG=""; NOTIFY_ON_LIMIT=0; WATCH=1; MAX_ROTATIONS=0; RESUME_DELAY=0; RESUME_MAX_TRIES=3; RESUME_MSG=continue; DESKTOP_FLAGS=""; CLI_FLAGS=""
+rm -f "$LIMIT_FLAG" "$CLI_ARGS_OUT" "$DESKTOP_ARGS_OUT.count"
+EGRESS=NONE; WATCH=0; OC_BIN="$ROOT/bincli/opencode"
+log "close-marker"
+check "launcher.log is deleted when a session closes" '( session "$ROOT/proj" ) && [ ! -e "$LOG" ]'
+log "close-marker-2"
+CLEAR_LOG_ON_CLOSE=0
+check "CLEAR_LOG_ON_CLOSE=0 keeps launcher.log" '( session "$ROOT/proj" ) && [ -e "$LOG" ]'
+CLEAR_LOG_ON_CLOSE=1; OC_BIN=""; EGRESS=PROXY; WATCH=1
+mkdir -p "$ROOT/binlimit2" "$ROOT/home/.config/ai.opencode.desktop/cli/9.9-x64"
+cat > "$ROOT/binlimit2/fake-desktop" <<'EOS'
+#!/usr/bin/env bash
+printf 'desktop\n' >> "$ORDER_OUT"
+n=$(cat "$DESKTOP_ARGS_OUT.count" 2>/dev/null || echo 0); n=$((n+1)); printf '%s' "$n" > "$DESKTOP_ARGS_OUT.count"
+if [ "$n" -le 2 ]; then
+  printf 'timestamp=%s.000Z level=ERROR message="free usage limit reached"\n' "$(date -u +%Y-%m-%dT%H:%M:%S)" >> "$LLOG"
+  sleep 15
+fi
+exit 0
+EOS
+cat > "$ROOT/home/.config/ai.opencode.desktop/cli/9.9-x64/opencode-cli" <<'EOS'
+#!/usr/bin/env bash
+if [ "$1" = "--version" ]; then echo "opencode-cli 9.9"; exit 0; fi
+if [ "$1 $2" = "debug paths" ]; then echo "/nonexistent/test.db"; exit 0; fi
+case " $* " in *" -c "*) printf 'resume\n' >> "$ORDER_OUT" ;; esac
+printf '%s\n' "$@" > "$CLI_ARGS_OUT"
+exit 0
+EOS
+chmod +x "$ROOT/binlimit2/fake-desktop" "$ROOT/home/.config/ai.opencode.desktop/cli/9.9-x64/opencode-cli"
+export ORDER_OUT="$ROOT/order.out"; : > "$ORDER_OUT"; rm -f "$DESKTOP_ARGS_OUT.count"
+DESKTOP_BIN="$ROOT/binlimit2/fake-desktop"; DESKTOP_CMD=(); OC_TARGET=DESKTOP; OC_BIN=""; CLI_BIN=""
+expected_order=$(printf 'desktop\nresume\ndesktop\nresume\ndesktop')
+check "desktop limit cycles send continue before reopening, then clear the log" '( PATH="/usr/bin:/bin" WATCH_INTERVAL=0.2 session_desktop "$ROOT/proj" ) && grep -qx -- "-c" "$CLI_ARGS_OUT" && grep -qx "continue" "$CLI_ARGS_OUT" && [ "$(cat "$ORDER_OUT")" = "$expected_order" ] && [ ! -e "$LOG" ]'
+OC_TARGET=CLI; DESKTOP_BIN=""; DESKTOP_CMD=""
+
+# 20 unit checks: final-drain scan, session pinning lookup, cap normalization, resume log scan
+OC_LOG="$ROOT/data/opencode/log/opencode.log"; START_ISO="2000-01-01T00:00:00"
+printf 'timestamp=%s.000Z level=ERROR message="free usage limit reached"\n' "$(date -u +%Y-%m-%dT%H:%M:%S)" >> "$OC_LOG"
+check "scan_log_for_limit finds a fresh limit line" 'scan_log_for_limit 0'
+START_ISO="2999-01-01T00:00:00"
+check "scan_log_for_limit ignores lines before START_ISO" '! scan_log_for_limit 0'
+START_ISO="2000-01-01T00:00:00"
+MAX_ROTATIONS=00; rotations=5
+check "rotation_cap_hit treats 00 as unlimited" '! rotation_cap_hit "$rotations"'
+MAX_ROTATIONS=0
+if command -v python3 >/dev/null 2>&1; then
+  STUB_DB="$ROOT/sessions.db"
+  python3 - "$STUB_DB" <<'PYEOF'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("CREATE TABLE session_v2 (id TEXT, directory TEXT, parent_id TEXT, time_archived INTEGER, time_updated INTEGER, time_created INTEGER)")
+con.executemany("INSERT INTO session_v2 VALUES (?,?,?,?,?,?)", [
+    ("ses_old", "/tmp/proj", None, None, 150, 100),
+    ("ses_new", "/tmp/proj", None, None, 300, 200),
+    ("ses_other", "/elsewhere", None, None, 999, 300),
+    ("ses_child", "/tmp/proj", "ses_new", None, 9999, 400),
+    ("ses_archived", "/tmp/proj", None, 123, 9998, 500)])
+con.commit(); con.close()
+PYEOF
+  mkdir -p "$ROOT/binpin"
+  cat > "$ROOT/binpin/opencode" <<'EOS'
+#!/usr/bin/env bash
+if [ "$1 $2" = "debug paths" ]; then echo "$STUB_DB"; exit 0; fi
+printf '%s\n' "$@" > "$CLI_ARGS_OUT"
+exit 0
+EOS
+  chmod +x "$ROOT/binpin/opencode"
+  export STUB_DB
+  check "session_id_for_folder returns the newest session id for the folder" '[ "$(session_id_for_folder "$ROOT/binpin/opencode" /tmp/proj)" = "ses_new" ]'
+  cat > "$ROOT/binpin/opencode" <<'EOS'
+#!/usr/bin/env bash
+if [ "$1 $2" = "debug paths" ]; then echo "$STUB_DB"; exit 0; fi
+if [ "$1" = run ]; then
+  printf 'timestamp=%s.000Z level=ERROR message="free usage limit reached"\n' "$(date -u +%Y-%m-%dT%H:%M:%S)" >> "$LLOG"
+fi
+exit 0
+EOS
+  chmod +x "$ROOT/binpin/opencode"
+  OC_BIN="$ROOT/binpin/opencode"; EGRESS=NONE; RESUME_AUTO=0; RESUME_STANDALONE=""
+  check "resume_chat detects a limit recorded only in the CLI log" 'resume_chat "$ROOT/proj" "$ROOT/binpin/opencode" ""; [ $? = 2 ]'
+  OC_BIN=""
+fi
+
+# 21 descendants_of/kill_app_pid kill the whole process tree, not just the root
+bash -c 'sleep 300 & echo $! > "$1"; wait' _ "$ROOT/tree.child" & tree_root=$!
+for i in $(seq 1 50); do [ -s "$ROOT/tree.child" ] && break; sleep 0.1; done
+tree_child=$(cat "$ROOT/tree.child")
+check "descendants_of finds the sleep child" 'kill -0 "$tree_root" 2>/dev/null && kill -0 "$tree_child" 2>/dev/null && descendants_of "$tree_root" | grep -qx "$tree_child"'
+kill_app_pid "$tree_root"
+wait "$tree_root" 2>/dev/null
+for i in $(seq 1 30); do ! kill -0 "$tree_child" 2>/dev/null && break; sleep 0.1; done
+check "kill_app_pid kills root and sleep child" '! kill -0 "$tree_root" 2>/dev/null && ! kill -0 "$tree_child" 2>/dev/null'
+kill -KILL "$tree_child" "$tree_root" 2>/dev/null || true   # failure-path cleanup; no-op if already dead
 
 echo
 echo "total=$total pass=$pass fail=$fail"

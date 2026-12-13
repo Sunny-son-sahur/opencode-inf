@@ -52,6 +52,9 @@ def emit(src: str, line: str) -> None:
             del OUTPUT[:1000]
 
 
+PRIMED_TAIL_LINES: list[str] = []  # seeded by prime_output, used as the Tailer's initial anchor
+
+
 def prime_output() -> None:
     if not LAUNCHER_LOG.exists():
         emit("gui", "OpenCode Infinite GUI ready.")
@@ -61,6 +64,7 @@ def prime_output() -> None:
             lines = fh.readlines()[-160:]
         for line in lines:
             emit("launcher", line)
+        PRIMED_TAIL_LINES.extend(ln.rstrip("\n") for ln in lines[-5:])
     except OSError:
         pass
     emit("gui", "OpenCode Infinite GUI ready.")
@@ -690,6 +694,11 @@ def build_args(target: str, route: str, rotate: bool, flags: list[str]) -> list[
 
 
 def start_session(payload: dict) -> tuple[bool, str, dict]:
+    with _STOP_LOCK:  # same lock as stop: never install a proc a concurrent stop then clobbers/kills
+        return _start_session_locked(payload)
+
+
+def _start_session_locked(payload: dict) -> tuple[bool, str, dict]:
     with LOCK:
         if SESSION.running and SESSION.proc and SESSION.proc.poll() is None:
             return False, "a session is already running", {}
@@ -792,7 +801,15 @@ def _clear_limit_notification() -> None:  # Stop dismisses the limit popup, if o
         pass
 
 
+_STOP_LOCK = threading.Lock()
+
+
 def stop_session() -> tuple[bool, str]:
+    with _STOP_LOCK:  # serialize concurrent Stop clicks (clear + kill sequence)
+        return _stop_session_locked()
+
+
+def _stop_session_locked() -> tuple[bool, str]:
     _clear_limit_notification()
     with LOCK:
         proc = SESSION.proc
@@ -817,10 +834,16 @@ def stop_session() -> tuple[bool, str]:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+    _clear_limit_notification()  # again: a limit may have fired during the grace window
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        pass
     with LOCK:
-        SESSION.exit_code = proc.poll()
-        SESSION.running = False
-        SESSION.proc = None
+        if SESSION.proc is proc:  # don't clobber a session started meanwhile
+            SESSION.exit_code = proc.poll()
+            SESSION.running = False
+            SESSION.proc = None
     return True, ""
 
 
@@ -931,24 +954,62 @@ class Tailer(threading.Thread):
 
     def run(self) -> None:
         pos = 0
+        ino: int | None = None
+        last_lines: list[str] = list(PRIMED_TAIL_LINES[-5:])  # anchor for resuming after trim/replace
         try:
             if LAUNCHER_LOG.exists():
-                pos = LAUNCHER_LOG.stat().st_size
+                st = LAUNCHER_LOG.stat()
+                pos = st.st_size
+                ino = st.st_ino
         except OSError:
             pos = 0
+
+        def emit_chunk(lines: list[str]) -> None:
+            for ln in lines:
+                emit("launcher", ln)
+                last_lines.append(ln)
+            del last_lines[:-5]
+
         while not self._stop.is_set():
             try:
-                if LAUNCHER_LOG.exists():
-                    size = LAUNCHER_LOG.stat().st_size
-                    if size < pos:
-                        pos = 0
-                    if size > pos:
-                        with LAUNCHER_LOG.open("r", encoding="utf-8", errors="replace") as fh:
-                            fh.seek(pos)
-                            chunk = fh.read()
-                            pos = fh.tell()
-                        for line in chunk.splitlines():
-                            emit("launcher", line)
+                try:
+                    fh = LAUNCHER_LOG.open("r", encoding="utf-8", errors="replace")
+                except OSError:
+                    pos = 0
+                    ino = None
+                    self._stop.wait(0.7)
+                    continue
+                with fh:
+                    fst = os.fstat(fh.fileno())  # decide on the opened fd: no stat->open race
+                    if ino is not None and (fst.st_ino != ino or fst.st_size < pos):
+                        # Replaced (trim mv) or truncated in place: resume after the
+                        # last lines we already emitted, if they're still present.
+                        lines = [ln.rstrip("\n") for ln in fh.readlines()]
+                        anchor = last_lines[-5:]
+                        start = len(lines)  # anchor aged out: skip backlog rather than duplicate it
+                        if anchor:
+                            for i in range(len(lines) - len(anchor), -1, -1):
+                                if lines[i:i + len(anchor)] == anchor:
+                                    start = i + len(anchor)
+                                    break
+                            else:
+                                if fst.st_size < pos:  # fresh smaller file: genuine recreate, emit from start
+                                    start = 0
+                        elif not lines:
+                            start = 0
+                        emit_chunk(lines[start:])
+                        pos = fh.tell()
+                    elif ino is None:
+                        pos = 0  # genuine recreate after deletion: emit from the start
+                        chunk = fh.read()
+                        pos = fh.tell()
+                        emit_chunk(chunk.splitlines())
+                    elif fst.st_size > pos:
+                        fh.seek(pos)
+                        chunk = fh.read()
+                        pos = fh.tell()
+                        emit_chunk(chunk.splitlines())
+                    ino = fst.st_ino
             except OSError:
                 pass
             self._stop.wait(0.7)

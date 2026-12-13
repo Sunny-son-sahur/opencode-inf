@@ -9,7 +9,7 @@
 #
 # Tested on Linux: bash 5.x, curl, node, opencode. Optional: warp-cli, tor, privoxy, jq.
 
-VERSION="linux-1.1.0"
+VERSION="linux-1.2.0"
 REPO="https://gitlab.com/jekooo/opencode-infinite"
 
 STATE_DIR="${OCI_STATE:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode-infinite}"

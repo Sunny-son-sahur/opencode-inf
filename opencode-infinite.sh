@@ -52,6 +52,8 @@ TRACE_TIMEOUT=5            # seconds for trace/gateway probes
 WATCH_INTERVAL=2           # seconds between watcher log polls
 RESUME_DELAY=0             # seconds to wait after rotating before resuming/reopening
 RESUME_MAX_TRIES=3         # consecutive still-limited desktop resumes before reopening anyway; 0 = unlimited
+KEEP_RETRYING=1            # keep rotating/resuming after a limit until it clears, instead of reopening idle
+RETRY_JITTER=10            # random extra seconds (0..this) between still-limited resume retries
 MAX_ROTATIONS=0            # stop after this many limit rotations in one session; 0 = unlimited
 NOTIFY_ON_LIMIT=0          # also send a desktop notification when a limit triggers a rotation
 LOG_MAX_KB=0               # trim launcher.log to the last 1000 lines past this size (KB); 0 = unlimited
@@ -130,7 +132,9 @@ add_set RESUME_AUTO Watcher bool 1 "Resume with --auto (auto-approve tools)." ""
 add_set RESUME_TIMEOUT Watcher num 90 "Seconds before a silent resume counts as a dead route." "10:900"
 add_set WATCH_INTERVAL Watcher num 2 "Seconds between watcher log polls." "1:60"
 add_set RESUME_DELAY Watcher num 0 "Seconds to wait after rotating, before resuming/reopening." "0:300"
-add_set RESUME_MAX_TRIES Watcher num 3 "Consecutive still-limited desktop resumes to try before reopening anyway. 0 = unlimited." "0:20"
+add_set RESUME_MAX_TRIES Watcher num 3 "Consecutive still-limited desktop resumes to try before reopening anyway. 0 = unlimited. Ignored while KEEP_RETRYING is on." "0:20"
+add_set KEEP_RETRYING Watcher bool 1 "Keep rotating and resuming after a limit until it clears, instead of reopening idle after RESUME_MAX_TRIES failed resumes. Still bounded by MAX_ROTATIONS." ""
+add_set RETRY_JITTER Watcher num 10 "Random extra seconds (0 up to this) added between still-limited resume retries." "0:300"
 add_set MAX_ROTATIONS Watcher num 0 "Stop the session after this many limit rotations. 0 = unlimited. The GUI launch field / OCI_MAX_ROTATIONS env overrides it per run." "0:100"
 add_set NOTIFY_ON_LIMIT Watcher bool 0 "Send a desktop notification when a limit triggers a rotation." ""
 add_set ON_CLOSE Watcher enum ask "After OpenCode closes: ask, quit, or auto-rotate into a new session (resume)." "ask,quit,resume"
@@ -968,6 +972,8 @@ egress_new(){ # rotate until a different, target-matching route answers
 PAT_NOOP='compaction|context length exceeded|context_length_exceeded|maximum context|content filter|content policy|ProviderModelNotFound|model not found|invalid model'
 PAT_LIMIT='usage limit|out of usage|insufficient credits|payment required|free usage|quota exceeded|resource[_ ]exhausted|rate limit|rate_limit|too many requests|status(Code)?[=: ]?429|HTTP 429|429 too many'
 PAT_TLS='ssl handshake|net_error|certificate verify failed|err_cert|unexpected eof while reading'
+PAT_GPU='GPU process isn.t usable|GPU process launch failed|Failed to send GetTerminationStatus|zygote_communication|error_code=1002|GPU process crashed|process crashed|Segmentation fault'
+GPU_BAD_FLAGS=(--use-gl=egl --use-angle=*)   # renderer-breaking flags seen crashing Electron GPU on some drivers
 
 START_ISO=""
 notify_limit(){
@@ -1000,6 +1006,18 @@ clear_notification(){ # dismiss the limit notification (GUI Stop button calls --
   elif [ ! -e "$NOTIFY_ID_FILE" ]; then mv "$taken" "$NOTIFY_ID_FILE" 2>/dev/null || rm -f "$taken"
   else rm -f "$taken"; fi
 }
+retry_sleep_secs(){ # $1 = failed tries so far -> RESUME_DELAY + random jitter (retries only)
+  local secs=${RESUME_DELAY:-0} jit=0
+  case ${RETRY_JITTER:-10} in ''|*[!0-9]*) jit=10 ;; *) jit=$((10#${RETRY_JITTER:-10})) ;; esac
+  case $secs in ''|*[!0-9]*) secs=0 ;; *) secs=$((10#$secs)) ;; esac
+  if [ "${1:-0}" != 0 ] && [ "$jit" != 0 ]; then secs=$(( secs + RANDOM % (jit + 1) )); fi
+  printf '%s' "$secs"
+}
+sleep_for_retry(){ # $1 = failed tries so far : interruptible-by-trap? plain sleep (group signals kill it)
+  local s; s=$(retry_sleep_secs "$1")
+  [ "$s" != 0 ] && sleep "$s"
+}
+
 rotation_cap_hit(){ # $1 = rotations so far; 0 = cap exceeded (MAX_ROTATIONS=0 means unlimited)
   local maxrot=0 count=${1:-0}
   case ${MAX_ROTATIONS:-0} in ''|*[!0-9]*) maxrot=0 ;; *) maxrot=$((10#${MAX_ROTATIONS:-0})) ;; esac
@@ -1089,7 +1107,7 @@ descendants_of(){ # root pid -> descendant pids, one per line. Single /proc snap
   local -A ppid_of=()
   for d in /proc/[0-9]*; do
     [ -r "$d/stat" ] || continue
-    read -r line < "$d/stat" 2>/dev/null || continue
+    read -r line 2>/dev/null < "$d/stat" || continue
     pid=${line%% *}; rest=${line##*) }; read -r state ppid _ <<< "$rest"
     case $pid in ''|*[!0-9]*) continue ;; esac
     ppid_of[$pid]=$ppid
@@ -1111,7 +1129,7 @@ descendants_of(){ # root pid -> descendant pids, one per line. Single /proc snap
 }
 pid_state(){ # pid -> single-letter state from /proc, empty if gone (zombies report Z)
   local line rest state ppid
-  read -r line < "/proc/$1/stat" 2>/dev/null || return 0
+  read -r line 2>/dev/null < "/proc/$1/stat" || return 0
   rest=${line##*) }; read -r state ppid _ <<< "$rest"
   printf '%s' "$state"
 }
@@ -1152,6 +1170,17 @@ wait_tree_gone(){ # pid : poll the snapshot tree (up to ~5s) until all gone (zom
   for p in $snapshot; do st=$(pid_state "$p"); [ -n "$st" ] && [ "$st" != Z ] && [ "$st" != X ] && alive=1; done
   [ $alive = 1 ] && log "wait_tree_gone: pid $pid tree still alive after KILL"
   return 0
+}
+
+scan_log_for_gpu_crash(){ # $1=pos : 0 if a fresh GPU-crash line exists in $OC_LOG after pos
+  local pos=$1 size chunk
+  [ -f "$OC_LOG" ] || return 1
+  size=$(stat -c%s "$OC_LOG" 2>/dev/null || echo 0)
+  case $size in ''|*[!0-9]*) return 1 ;; esac
+  [ "$size" -lt "$pos" ] && pos=0
+  [ "$size" -gt "$pos" ] || return 1
+  chunk=$(tail -c +$((pos + 1)) "$OC_LOG" 2>/dev/null)
+  printf '%s\n' "$chunk" | grep -Eiq "$PAT_GPU"
 }
 
 watch_log(){
@@ -1301,14 +1330,26 @@ session_impl(){
       warn "limit hit — rotating the exit and resuming the chat..."
       wait_tree_gone "$exited_pid"
       egress_new || return 1
-      [ -n "${RESUME_DELAY:-0}" ] && [ "$RESUME_DELAY" != 0 ] && sleep "$RESUME_DELAY"
+      sleep_for_retry 0
       RESUME_STANDALONE=""; [ ${#STANDALONE[@]} -gt 0 ] && RESUME_STANDALONE=--standalone
       resume_chat "$folder" "$OC_BIN" "$(session_id_for_folder "$OC_BIN" "$folder")"; r=$?
       clear_notification
       if [ "$r" = 2 ] || [ "$r" = 124 ]; then
-        rotations=$((rotations+1)); prepaid=1   # next rotation is already counted; don't recount at its limit hit
-        if rotation_cap_hit "$rotations"; then return 1; fi
-        warn "the new route is limited or silent too; rotating again."; cont=1; continue
+        while :; do
+          rotations=$((rotations+1)); prepaid=1   # next rotation is already counted; don't recount at its limit hit
+          if rotation_cap_hit "$rotations"; then return 1; fi
+          if [ "${KEEP_RETRYING:-0}" != 1 ]; then
+            warn "the new route is limited or silent too; rotating again."
+            break
+          fi
+          warn "the new route is limited or silent too — keep trying until it clears..."
+          egress_new || return 1
+          sleep_for_retry 1
+          resume_chat "$folder" "$OC_BIN" "$(session_id_for_folder "$OC_BIN" "$folder")"; r=$?
+          clear_notification
+          [ "$r" = 2 ] || [ "$r" = 124 ] || break
+        done
+        cont=1; continue
       fi
       [ "$r" = 0 ] || warn "resume exited $r; opening the chat anyway."
       cont=1
@@ -1325,7 +1366,7 @@ session_desktop_impl(){
   resolve_target || { err "opencode-desktop was not found, even after a whole-PC scan. Set DESKTOP_BIN in Settings (App) or run --rescan."; return 1; }
   [ "$WATCH" = 1 ] || { [ -n "${MAX_ROTATIONS:-0}" ] && [ "${MAX_ROTATIONS:-0}" != 0 ] && warn "MAX_ROTATIONS has no effect while WATCH is off (no limit watcher)."; }
   printf '%s' "$folder" > "$LAST_FOLDER" 2>/dev/null || true
-  local rc wpid saved_log=$OC_LOG rotations=0 pos=0 exited_pid=""
+  local rc wpid saved_log=$OC_LOG rotations=0 pos=0 exited_pid="" gpu_retries=0
   local -a desktop_extra=()
   [ -n "${DESKTOP_FLAGS:-}" ] && read -r -a desktop_extra <<< "$DESKTOP_FLAGS"
   [ -n "$DESKTOP_LOG" ] && OC_LOG=$DESKTOP_LOG
@@ -1376,13 +1417,17 @@ session_desktop_impl(){
           log "desktop resume skipped: no cli found"
           break
         fi
-        [ -n "${RESUME_DELAY:-0}" ] && [ "$RESUME_DELAY" != 0 ] && sleep "$RESUME_DELAY"
+        sleep_for_retry "$resume_tries"
         sid=$(session_id_for_folder "$RESUME_BIN" "$folder")
         resume_chat "$folder" "$RESUME_BIN" "$sid"; r=$?
         if [ "$r" = 2 ] || [ "$r" = 124 ]; then
           rotations=$((rotations+1)); resume_tries=$((resume_tries+1))
           if rotation_cap_hit "$rotations"; then clear_notification; return 1; fi
           if [ "$tries_cap" != 0 ] && [ "$resume_tries" -ge "$tries_cap" ]; then
+            if [ "${KEEP_RETRYING:-0}" = 1 ]; then
+              warn "still limited after $resume_tries resumes — keep trying until it clears..."
+              continue
+            fi
             warn "still limited after $resume_tries resumes — reopening the desktop app anyway."
             break
           fi
@@ -1397,6 +1442,19 @@ session_desktop_impl(){
       continue
     fi
     OC_LOG=$saved_log
+    # GPU renderer crash (clean user close has rc 0/130/143 and no GPU lines):
+    # retry once with software rendering instead of dying silently.
+    if [ "$rc" != 0 ] && [ "$rc" != 130 ] && [ "$rc" != 143 ] && [ -n "${DESKTOP_LOG:-$OC_LOG}" ] && scan_log_for_gpu_crash "$pos"; then
+      gpu_retries=$((gpu_retries+1))
+      if [ "$gpu_retries" -le 2 ]; then
+        warn "desktop crashed (GPU) rc=$rc — retrying with software rendering..."
+        log "desktop gpu crash rc=$rc retry=$gpu_retries folder=$folder"
+        desktop_extra+=(--disable-gpu --disable-gpu-compositing --in-process-gpu --no-sandbox)
+        continue
+      fi
+      warn "desktop keeps crashing in the GPU process (rc=$rc). Try: Settings -> App -> DESKTOP_FLAGS=--disable-gpu --disable-gpu-compositing --in-process-gpu --no-sandbox, then restart. See ~/.config/ai.opencode.desktop/logs/"
+      log "desktop gpu crash: giving up after $gpu_retries retries rc=$rc"
+    fi
     case $rc in 0|130|143) return 0;; esac
     warn "OpenCode Desktop exited with code $rc."
     return "$rc"
@@ -1683,6 +1741,7 @@ OpenCode Infinite $VERSION (Linux)
   opencode-infinite.sh --rotate        rotate now on the default (or --preset) route and exit
   opencode-infinite.sh --settings-json print the settings schema and current values as JSON
   opencode-infinite.sh --rescan        force a fresh whole-PC scan for the CLI and desktop, print both paths, cache them
+  opencode-infinite.sh --desktop-test  launch the desktop briefly and report whether it survives (GPU/crash diagnosis)
   opencode-infinite.sh --clear-notify  dismiss the limit notification (used by the GUI Stop button)
   opencode-infinite.sh --version       print the version
   opencode-infinite.sh --help          this text
@@ -1694,7 +1753,7 @@ EOF
 
 main(){
   local opt_help=0 opt_auto=0 opt_status=0 opt_install=0 opt_warp=0 preset="" want_new_ip=0 run_mode=0 opt_target=""
-  local opt_json=0 opt_version=0 opt_rotate=0 opt_rescan=0 opt_clear_notify=0
+  local opt_json=0 opt_version=0 opt_rotate=0 opt_rescan=0 opt_clear_notify=0 opt_desktop_test=0
   local -a run_args=()
   while [ $# -gt 0 ]; do
     case $1 in
@@ -1712,6 +1771,7 @@ main(){
       --rotate) opt_rotate=1;;
       --settings-json) opt_json=1;;
       --rescan) opt_rescan=1;;
+      --desktop-test) opt_desktop_test=1;;
       --clear-notify) opt_clear_notify=1;;
       --version) opt_version=1;;
       --) shift; run_args=("$@"); break;;
@@ -1737,6 +1797,35 @@ main(){
     if find_opencode 1; then printf 'cli: %s\n' "$OC_BIN"; else printf 'cli: not found\n'; rc=1; fi
     if find_desktop 1; then printf 'desktop: %s\n' "${DESKTOP_CMD[*]}"; else printf 'desktop: not found\n'; rc=1; fi
     exit $rc
+  fi
+  if [ "$opt_desktop_test" = 1 ]; then
+    OC_TARGET=DESKTOP
+    resolve_target || { err "opencode-desktop not found (set DESKTOP_BIN or run --rescan)."; exit 1; }
+    printf 'desktop cmd: %s\n' "${TARGET_CMD[*]}"
+    local -a test_flags=()
+    [ -n "${DESKTOP_FLAGS:-}" ] && read -r -a test_flags <<< "$DESKTOP_FLAGS"
+    printf 'launching for up to 10s with flags: %s\n' "${test_flags[*]:-(none)}"
+    local tlog; tlog=$(mktemp /tmp/opencode-desktop-test.XXXXXX)
+    timeout -k 2 10 "${TARGET_CMD[@]}" "${test_flags[@]}" >"$tlog" 2>&1 &
+    local tpid=$! waited=0 alive=1
+    while [ $waited -lt 50 ]; do
+      kill -0 "$tpid" 2>/dev/null || { alive=0; break; }
+      sleep 0.2; waited=$((waited+1))
+    done
+    if [ $alive = 1 ]; then
+      kill "$tpid" 2>/dev/null; sleep 1; kill -9 "$tpid" 2>/dev/null
+      printf 'result: desktop SURVIVED 10s (still running when stopped)\n'
+    else
+      wait "$tpid"; local trc=$?
+      printf 'result: desktop exited early rc=%s (waited %s x 0.2s)\n' "$trc" "$waited"
+    fi
+    if grep -Eiq "$PAT_GPU" "$tlog"; then
+      printf 'diagnosis: GPU/renderer crash. Retry with:\n  --ozone-platform=x11 --disable-gpu --disable-gpu-compositing --in-process-gpu --no-sandbox\n(as DESKTOP_FLAGS in Settings -> App, or append to this command)\n'
+    elif [ $alive = 1 ]; then printf 'diagnosis: OK — desktop launches and stays up.\n'
+    else printf 'diagnosis: exited without GPU errors — may be single-instance handoff (another instance already running) or a clean quit. Close other instances and retry.\n'; fi
+    printf -- '--- last 40 lines of stderr ---\n'; tail -n 40 "$tlog"
+    rm -f "$tlog"
+    exit 0
   fi
   [ "$opt_status" = 1 ] && { route_status; exit 0; }
   [ "$opt_install" = 1 ] && { install_commands; exit $?; }

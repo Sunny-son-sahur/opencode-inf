@@ -436,6 +436,59 @@ for i in $(seq 1 30); do ! kill -0 "$tree_child" 2>/dev/null && break; sleep 0.1
 check "kill_app_pid kills root and sleep child" '! kill -0 "$tree_root" 2>/dev/null && ! kill -0 "$tree_child" 2>/dev/null'
 kill -KILL "$tree_child" "$tree_root" 2>/dev/null || true   # failure-path cleanup; no-op if already dead
 
+# 22 keep-retrying: jitter bounds, desktop retries past RESUME_MAX_TRIES until clear, CLI cap still bounds
+RESUME_DELAY=2; RETRY_JITTER=0
+check "retry_sleep_secs is exact with zero jitter" '[ "$(retry_sleep_secs 1)" = 2 ] && [ "$(retry_sleep_secs 0)" = 2 ]'
+RETRY_JITTER=10
+check "retry_sleep_secs stays within delay..delay+jitter on retries" 'v=$(retry_sleep_secs 1); [ "$v" -ge 2 ] && [ "$v" -le 12 ] && [ "$(retry_sleep_secs 0)" = 2 ]'
+RESUME_DELAY=0; RETRY_JITTER=0
+mkdir -p "$ROOT/binlimit3" "$ROOT/bincli3"
+cat > "$ROOT/binlimit3/fake-desktop" <<'EOS'
+#!/usr/bin/env bash
+printf 'desktop\n' >> "$ORDER2_OUT"
+n=$(cat "$DESKTOP_ARGS_OUT.count2" 2>/dev/null || echo 0); n=$((n+1)); printf '%s' "$n" > "$DESKTOP_ARGS_OUT.count2"
+if [ "$n" -le 1 ]; then
+  printf 'timestamp=%s.000Z level=ERROR message="free usage limit reached"\n' "$(date -u +%Y-%m-%dT%H:%M:%S)" >> "$LLOG"
+  sleep 15
+fi
+exit 0
+EOS
+cat > "$ROOT/home/.config/ai.opencode.desktop/cli/9.9-x64/opencode-cli" <<'EOS'
+#!/usr/bin/env bash
+if [ "$1" = "--version" ]; then echo "opencode-cli 9.9"; exit 0; fi
+if [ "$1 $2" = "debug paths" ]; then echo "/nonexistent/test.db"; exit 0; fi
+if [ "$1" = run ]; then
+  printf 'resume\n' >> "$ORDER2_OUT"
+  n=$(cat "$CLI_ARGS_OUT.count" 2>/dev/null || echo 0); n=$((n+1)); printf '%s' "$n" > "$CLI_ARGS_OUT.count"
+  printf '%s\n' "$@" > "$CLI_ARGS_OUT"
+  if [ "$n" -le 2 ]; then echo "HTTP 429 too many requests"; fi
+fi
+exit 0
+EOS
+chmod +x "$ROOT/binlimit3/fake-desktop" "$ROOT/home/.config/ai.opencode.desktop/cli/9.9-x64/opencode-cli"
+export ORDER2_OUT="$ROOT/order2.out"; : > "$ORDER2_OUT"; rm -f "$DESKTOP_ARGS_OUT.count2" "$CLI_ARGS_OUT.count"
+: > "$LLOG"   # hermetic: earlier sections appended limit lines to this shared log
+egress_new(){ ok "  exit 10.0.0.$RANDOM"; return 0; }
+DESKTOP_BIN="$ROOT/binlimit3/fake-desktop"; DESKTOP_CMD=(); OC_TARGET=DESKTOP; OC_BIN=""; CLI_BIN=""; EGRESS=PROXY
+WATCH=1; MAX_ROTATIONS=0; RESUME_MAX_TRIES=1; KEEP_RETRYING=1; RESUME_AUTO=0; RESUME_STANDALONE=""; STANDALONE=()
+expected_order2=$(printf 'desktop\nresume\nresume\nresume\ndesktop')
+check "desktop keeps retrying past RESUME_MAX_TRIES until the limit clears" '( PATH="/usr/bin:/bin" WATCH_INTERVAL=0.2 session_desktop "$ROOT/proj" ) && [ "$(cat "$ORDER2_OUT")" = "$expected_order2" ] && [ ! -e "$LOG" ]'
+OC_TARGET=CLI; DESKTOP_BIN=""; DESKTOP_CMD=""
+cat > "$ROOT/bincli3/opencode" <<'EOS'
+#!/usr/bin/env bash
+if [ "$1 $2" = "debug paths" ]; then echo "/nonexistent/test.db"; exit 0; fi
+printf 'timestamp=%s.000Z level=ERROR message="free usage limit reached"\n' "$(date -u +%Y-%m-%dT%H:%M:%S)" >> "$LLOG"
+if [ "$1" = run ]; then exit 0; fi
+sleep 15
+exit 0
+EOS
+chmod +x "$ROOT/bincli3/opencode"
+egress_new(){ n=$(cat "$ROOT/egress.count" 2>/dev/null || echo 0); n=$((n+1)); printf '%s' "$n" > "$ROOT/egress.count"; ok "  exit 10.0.0.$n"; return 0; }
+rm -f "$ROOT/egress.count"
+OC_BIN="$ROOT/bincli3/opencode"; EGRESS=PROXY; MAX_ROTATIONS=2; KEEP_RETRYING=1
+check "CLI keep-retrying still stops at MAX_ROTATIONS" '! ( WATCH_INTERVAL=0.2 session "$ROOT/proj" ) && [ "$(cat "$ROOT/egress.count")" = 2 ]'
+MAX_ROTATIONS=0; OC_BIN=""; KEEP_RETRYING=1
+
 echo
 echo "total=$total pass=$pass fail=$fail"
 [ "$fail" = 0 ]

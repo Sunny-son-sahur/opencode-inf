@@ -1080,9 +1080,9 @@ class Handler(BaseHTTPRequestHandler):
                     "schema": SCHEMA,
                     "settings": dict(SETTINGS),
                     "bin": {"cli": find_cli(), "desktop": find_desktop()},
-                    "desktop_flags": "--ozone-platform=x11 --disable-gpu"
+                    "desktop_flags": "--ozone-platform=x11 --disable-gpu --disable-gpu-compositing --in-process-gpu --no-sandbox"
                     if os.environ.get("WAYLAND_DISPLAY")
-                    else "",
+                    else "--disable-gpu --disable-gpu-compositing --in-process-gpu",
                     "routes": {
                         "WARP": shutil.which("warp-cli") is not None,
                         "TOR": shutil.which("tor") is not None and shutil.which("privoxy") is not None,

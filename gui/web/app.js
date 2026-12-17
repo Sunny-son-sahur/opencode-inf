@@ -493,7 +493,7 @@
     });
     $('#folder').addEventListener('change', () => localStorage.setItem('oci.folder', $('#folder').value.trim()));
     $('#waylandFix').addEventListener('click', () => {
-      $('#desktopFlags').value = '--ozone-platform=x11 --disable-gpu';
+      $('#desktopFlags').value = '--ozone-platform=x11 --disable-gpu --disable-gpu-compositing --in-process-gpu --no-sandbox';
       localStorage.setItem('oci.flags', $('#desktopFlags').value);
       toast('Wayland/Vulkan flags set for this run.');
     });
